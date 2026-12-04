@@ -138,9 +138,11 @@ The second parameter to this function is the lexer, of type `TSLexer`. The `TSLe
 - **`TSSymbol result_symbol`** — The symbol that was recognized. Your scan function should _assign_ to this field one of
 the values from the `TokenType` enum, described above.
 
-- **`void (*advance)(TSLexer *, bool skip)`** — A function for advancing to the next character. If you pass `true` for
-the second argument, the current character will be treated as whitespace; whitespace won't be included in the text range
-associated with tokens emitted by the external scanner.
+- **`void (*advance)(TSLexer *, bool skip)`** — A function for advancing to the next character. If `skip` is `true`, the
+current character will be treated as skipped text and will not be included in the text range associated with tokens emitted
+by the external scanner. This is typically used before a token starts, such as when skipping leading whitespace. After a
+token has started, `skip` should generally be `false`. In particular, calling `advance(lexer, true)` after `mark_end` can
+affect the token's starting position and lead to incorrect or zero-length token ranges.
 
 - **`void (*mark_end)(TSLexer *)`** — A function for marking the end of the recognized token. This allows matching tokens
 that require multiple characters of lookahead. By default, (if you don't call `mark_end`), any character that you moved
@@ -222,11 +224,10 @@ array macros from `tree_sitter/array.h`.
 There are quite a few of them provided for you, but here's how you could get started tracking some state. Check out the header
 itself for more detailed documentation.
 
-```admonish attention
-Do not use any of the array functions or macros that are prefixed with an underscore and have comments saying
-that it is not what you are looking for. These are internal functions used as helpers by other macros that are public.
-They are not meant to be used directly, nor are they what you want.
-```
+> [!WARNING]
+> Do not use any of the array functions or macros that are prefixed with an underscore and have comments saying
+> that it is not what you are looking for. These are internal functions used as helpers by other macros that are public.
+> They are not meant to be used directly, nor are they what you want.
 
 ```c
 #include "tree_sitter/parser.h"
@@ -368,13 +369,12 @@ However, when you use rule references (like `$.if_keyword`) in the externals arr
 in the grammar, Tree-sitter cannot fall back to its internal lexer. In this case, the external scanner is solely responsible
 for recognizing these tokens.
 
-```admonish danger
-- External scanners can easily create infinite loops
-
-- Be extremely careful when emitting zero-width tokens
-
-- Always use the `eof` function when looping through characters
-```
+> [!CAUTION]
+> - External scanners can easily create infinite loops
+>
+> - Be extremely careful when emitting zero-width tokens
+>
+> - Always use the `eof` function when looping through characters
 
 [ejs]: https://ejs.co
 [enum]: https://en.wikipedia.org/wiki/Enumerated_type#C

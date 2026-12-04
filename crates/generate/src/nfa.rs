@@ -1,9 +1,8 @@
 use std::{
-    char,
     cmp::{Ordering, max},
     fmt,
+    hash::{Hash, Hasher},
     iter::ExactSizeIterator,
-    mem::{self, swap},
     ops::{Range, RangeInclusive},
 };
 
@@ -13,20 +12,56 @@ pub struct CharacterSet {
     ranges: Vec<Range<u32>>,
 }
 
+/// The id of a state in an [`Nfa`], its index in [`Nfa::states`].
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[repr(transparent)]
+pub struct NfaStateId(u32);
+
+impl NfaStateId {
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+
+    /// Whether two slices of ids are equal, compared in bulk.
+    #[must_use]
+    pub fn slices_eq(a: &[Self], b: &[Self]) -> bool {
+        Self::as_u32s(a) == Self::as_u32s(b)
+    }
+
+    const fn as_u32s(ids: &[Self]) -> &[u32] {
+        // SAFETY: `NfaStateId` is a transparent `u32`.
+        unsafe { &*(std::ptr::from_ref(ids) as *const [u32]) }
+    }
+}
+
+impl Hash for NfaStateId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+
+    // Hash a slice of ids in one block, like `[u32]` does, instead of id by id.
+    fn hash_slice<H: Hasher>(data: &[Self], state: &mut H) {
+        u32::hash_slice(Self::as_u32s(data), state);
+    }
+}
+
 /// A state in an NFA representing a regular grammar.
 #[derive(Debug, PartialEq, Eq)]
 pub enum NfaState {
     Advance {
         chars: CharacterSet,
-        state_id: u32,
+        state_id: NfaStateId,
         is_sep: bool,
         precedence: i32,
     },
-    Split(u32, u32),
+    Split(NfaStateId, NfaStateId),
     Accept {
         variable_index: usize,
         precedence: i32,
     },
+    /// The end of input. It has no transitions, as the lexer checks for eof separately.
+    EndOfInput,
 }
 
 #[derive(PartialEq, Eq, Default)]
@@ -36,8 +71,12 @@ pub struct Nfa {
 
 #[derive(Debug)]
 pub struct NfaCursor<'a> {
-    pub(crate) state_ids: Vec<u32>,
+    pub(crate) state_ids: Vec<NfaStateId>,
     nfa: &'a Nfa,
+    /// The states `reset` has reached, including splits, in the order it reached them.
+    reached: Vec<NfaStateId>,
+    /// Whether each NFA state is in `reached`.
+    is_reached: Vec<bool>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -45,10 +84,66 @@ pub struct NfaTransition {
     pub characters: CharacterSet,
     pub is_separator: bool,
     pub precedence: i32,
-    pub states: Vec<u32>,
+    pub states: Vec<NfaStateId>,
 }
 
 const END: u32 = char::MAX as u32 + 1;
+
+/// Rewrites a set's ranges as they're read in order: once finished, the ranges that were read
+/// are replaced by the ones that were kept.
+struct RangeRewriter<'a> {
+    /// The ranges of the set being rewritten
+    ranges: &'a mut Vec<Range<u32>>,
+    /// How many ranges have been kept. They are at the front of [`Self::ranges`].
+    kept: usize,
+    /// The index of the first range not read yet. Always >= [`Self::kept`].
+    read: usize,
+}
+
+impl<'a> RangeRewriter<'a> {
+    /// Starts reading at `ranges[start]`, keeping the ranges before it where they are.
+    const fn new(ranges: &'a mut Vec<Range<u32>>, start: usize) -> Self {
+        Self {
+            ranges,
+            kept: start,
+            read: start,
+        }
+    }
+
+    /// The next range, if any.
+    #[inline]
+    fn next(&mut self) -> Option<Range<u32>> {
+        let range = self.ranges.get(self.read)?.clone();
+        self.read += 1;
+        Some(range)
+    }
+
+    /// Keeps a range, after the ones kept so far.
+    #[inline]
+    fn keep(&mut self, range: Range<u32>) {
+        if self.kept < self.read {
+            self.ranges[self.kept] = range;
+        } else {
+            debug_assert_eq!(self.kept, self.read);
+            // Splitting a range can keep more ranges than were read.
+            self.ranges.insert(self.kept, range);
+            self.read += 1;
+        }
+        self.kept += 1;
+    }
+
+    /// Keeps `current`, the partly read range, if any, and every range not read yet.
+    #[inline]
+    fn finish(mut self, current: Option<Range<u32>>) {
+        if let Some(range) = current {
+            self.keep(range);
+        }
+        debug_assert!(self.kept <= self.read);
+        if self.kept < self.read {
+            self.ranges.drain(self.kept..self.read);
+        }
+    }
+}
 
 impl CharacterSet {
     /// Create a character set with a single character.
@@ -65,7 +160,7 @@ impl CharacterSet {
     #[cfg(test)]
     fn from_range(mut first: char, mut last: char) -> Self {
         if first > last {
-            swap(&mut first, &mut last);
+            std::mem::swap(&mut first, &mut last);
         }
         Self {
             ranges: vec![(first as u32)..(last as u32 + 1)],
@@ -107,6 +202,7 @@ impl CharacterSet {
         self
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn add_char(mut self, c: char) -> Self {
         self.add_int_range(0, c as u32, c as u32 + 1);
@@ -135,6 +231,12 @@ impl CharacterSet {
     }
 
     fn add_int_range(&mut self, mut i: usize, start: u32, end: u32) -> usize {
+        // Regex character classes provide sorted, disjoint ranges.
+        if self.ranges.last().is_none_or(|range| range.end < start) {
+            let index = self.ranges.len();
+            self.ranges.push(start..end);
+            return index;
+        }
         while i < self.ranges.len() {
             let range = &mut self.ranges[i];
             if range.start > end {
@@ -161,20 +263,29 @@ impl CharacterSet {
 
     #[must_use]
     pub fn does_intersect(&self, other: &Self) -> bool {
-        let mut left_ranges = self.ranges.iter();
-        let mut right_ranges = other.ranges.iter();
-        let mut left_range = left_ranges.next();
-        let mut right_range = right_ranges.next();
-        while let (Some(left), Some(right)) = (&left_range, &right_range) {
+        self.first_overlap(other).is_some()
+    }
+
+    /// The indices of the first range in `self` and the first range in `other` that overlap.
+    fn first_overlap(&self, other: &Self) -> Option<(usize, usize)> {
+        let mut left_index = 0;
+        let mut right_index = 0;
+        while let (Some(left), Some(right)) =
+            (self.ranges.get(left_index), other.ranges.get(right_index))
+        {
             if left.end <= right.start {
-                left_range = left_ranges.next();
+                // [ L ]
+                //     [ R ]
+                left_index += 1;
             } else if left.start >= right.end {
-                right_range = right_ranges.next();
+                //     [ L ]
+                // [ R ]
+                right_index += 1;
             } else {
-                return true;
+                return Some((left_index, right_index));
             }
         }
-        false
+        None
     }
 
     /// Get the set of characters that are present in both this set
@@ -182,112 +293,64 @@ impl CharacterSet {
     /// of the operands.
     #[allow(clippy::return_self_not_must_use)]
     pub fn remove_intersection(&mut self, other: &mut Self) -> Self {
+        // The ranges before the first overlap stay where they are.
+        let Some((left_start, right_start)) = self.first_overlap(other) else {
+            return Self::empty();
+        };
         let mut intersection = Vec::new();
-        let mut left_i = 0;
-        let mut right_i = 0;
-        while left_i < self.ranges.len() && right_i < other.ranges.len() {
-            let left = &mut self.ranges[left_i];
-            let right = &mut other.ranges[right_i];
-
-            match left.start.cmp(&right.start) {
-                Ordering::Less => {
-                    // [ L ]
-                    //     [ R ]
-                    if left.end <= right.start {
-                        left_i += 1;
-                        continue;
-                    }
-
-                    match left.end.cmp(&right.end) {
-                        // [ L ]
-                        //   [ R ]
-                        Ordering::Less => {
-                            intersection.push(right.start..left.end);
-                            swap(&mut left.end, &mut right.start);
-                            left_i += 1;
-                        }
-
-                        // [  L  ]
-                        //   [ R ]
-                        Ordering::Equal => {
-                            intersection.push(right.clone());
-                            left.end = right.start;
-                            other.ranges.remove(right_i);
-                        }
-
-                        // [   L   ]
-                        //   [ R ]
-                        Ordering::Greater => {
-                            intersection.push(right.clone());
-                            let new_range = left.start..right.start;
-                            left.start = right.end;
-                            self.ranges.insert(left_i, new_range);
-                            other.ranges.remove(right_i);
-                            left_i += 1;
-                        }
-                    }
-                }
+        let mut left = RangeRewriter::new(&mut self.ranges, left_start);
+        let mut right = RangeRewriter::new(&mut other.ranges, right_start);
+        let mut left_range = left.next();
+        let mut right_range = right.next();
+        while let (Some(l), Some(r)) = (&mut left_range, &mut right_range) {
+            if l.end <= r.start {
                 // [ L ]
-                // [  R  ]
-                Ordering::Equal if left.end < right.end => {
-                    intersection.push(left.start..left.end);
-                    right.start = left.end;
-                    self.ranges.remove(left_i);
-                }
-                // [ L ]
+                //     [ R ]
+                left.keep(l.clone());
+                left_range = left.next();
+            } else if r.end <= l.start {
+                //     [ L ]
                 // [ R ]
-                Ordering::Equal if left.end == right.end => {
-                    intersection.push(left.clone());
-                    self.ranges.remove(left_i);
-                    other.ranges.remove(right_i);
+                right.keep(r.clone());
+                right_range = right.next();
+            } else {
+                // The ranges overlap. Either one can start first, or both together, and either
+                // one can end first, or both together. The starts are handled first, then the
+                // ends.
+                //
+                // Up to the later start, the characters are only in the range that starts
+                // first, so that part stays in its set.
+                //
+                // [ L ...            [ L ...
+                //   [ R ...    or  [ R ...
+                if l.start < r.start {
+                    left.keep(l.start..r.start);
+                    l.start = r.start;
+                } else if r.start < l.start {
+                    right.keep(r.start..l.start);
+                    r.start = l.start;
                 }
-                // [  L  ]
-                // [ R ]
-                Ordering::Equal if left.end > right.end => {
-                    intersection.push(right.clone());
-                    left.start = right.end;
-                    other.ranges.remove(right_i);
+
+                // Both ranges now start together, and up to the earlier end, the characters
+                // are in both sets. A range that ends there is used up, so the next range from
+                // its set takes its place, and the rest of the other range is compared with it.
+                //
+                // [ L ]            [ L ]          [  L  ]
+                // [  R  ]    or    [ R ]    or    [ R ]
+                let end = l.end.min(r.end);
+                intersection.push(l.start..end);
+                l.start = end;
+                r.start = end;
+                if l.start == l.end {
+                    left_range = left.next();
                 }
-                Ordering::Equal => {}
-                Ordering::Greater => {
-                    //     [ L ]
-                    // [ R ]
-                    if left.start >= right.end {
-                        right_i += 1;
-                        continue;
-                    }
-
-                    match left.end.cmp(&right.end) {
-                        //   [ L ]
-                        // [   R   ]
-                        Ordering::Less => {
-                            intersection.push(left.clone());
-                            let new_range = right.start..left.start;
-                            right.start = left.end;
-                            other.ranges.insert(right_i, new_range);
-                            self.ranges.remove(left_i);
-                            right_i += 1;
-                        }
-
-                        //   [ L ]
-                        // [  R  ]
-                        Ordering::Equal => {
-                            intersection.push(left.clone());
-                            right.end = left.start;
-                            self.ranges.remove(left_i);
-                        }
-
-                        //   [   L   ]
-                        // [   R   ]
-                        Ordering::Greater => {
-                            intersection.push(left.start..right.end);
-                            swap(&mut left.start, &mut right.end);
-                            right_i += 1;
-                        }
-                    }
+                if r.start == r.end {
+                    right_range = right.next();
                 }
             }
         }
+        left.finish(left_range);
+        right.finish(right_range);
         Self {
             ranges: intersection,
         }
@@ -295,7 +358,11 @@ impl CharacterSet {
 
     /// Produces a `CharacterSet` containing every character in `self` that is not present in
     /// `other`.
-    #[allow(clippy::must_use_candidate, clippy::return_self_not_must_use)]
+    #[allow(
+        clippy::must_use_candidate,
+        clippy::return_self_not_must_use,
+        dead_code
+    )]
     pub fn difference(mut self, mut other: Self) -> Self {
         self.remove_intersection(&mut other);
         self
@@ -454,9 +521,14 @@ impl Nfa {
     }
 
     #[must_use]
-    pub fn last_state_id(&self) -> u32 {
-        assert!(!self.states.is_empty());
-        self.states.len() as u32 - 1
+    pub fn last_state_id(&self) -> NfaStateId {
+        assert_ne!(self.states, [] as [NfaState; 0]);
+        NfaStateId(self.states.len() as u32 - 1)
+    }
+
+    /// The id of every state, in order.
+    pub fn state_ids(&self) -> impl Iterator<Item = NfaStateId> {
+        (0..self.states.len() as u32).map(NfaStateId)
     }
 }
 
@@ -473,21 +545,58 @@ impl fmt::Debug for Nfa {
 
 impl<'a> NfaCursor<'a> {
     #[must_use]
-    pub fn new(nfa: &'a Nfa, mut states: Vec<u32>) -> Self {
+    pub fn new(nfa: &'a Nfa, states: Vec<NfaStateId>) -> Self {
         let mut result = Self {
             nfa,
             state_ids: Vec::new(),
+            reached: Vec::new(),
+            is_reached: vec![false; nfa.states.len()],
         };
-        result.add_states(&mut states);
+        result.reset(states);
         result
     }
 
-    pub fn reset(&mut self, mut states: Vec<u32>) {
+    /// Sets the cursor to the given states and every state their splits lead to.
+    pub fn reset(&mut self, mut states: Vec<NfaStateId>) {
+        // Without a split, the states are their own closure.
+        if !states
+            .iter()
+            .any(|&id| matches!(self.nfa.states[id.index()], NfaState::Split(..)))
+        {
+            states.sort_unstable();
+            states.dedup();
+            self.state_ids = states;
+            return;
+        }
         self.state_ids.clear();
-        self.add_states(&mut states);
+        self.reached.clear();
+        for state_id in states {
+            self.reach(state_id);
+        }
+        for i in 0.. {
+            let Some(&state_id) = self.reached.get(i) else {
+                break;
+            };
+            if let NfaState::Split(left, right) = self.nfa.states[state_id.index()] {
+                self.reach(left);
+                self.reach(right);
+            } else {
+                self.state_ids.push(state_id);
+            }
+        }
+        for &state_id in &self.reached {
+            self.is_reached[state_id.index()] = false;
+        }
+        self.state_ids.sort_unstable();
     }
 
-    pub fn force_reset(&mut self, states: Vec<u32>) {
+    fn reach(&mut self, state_id: NfaStateId) {
+        if !std::mem::replace(&mut self.is_reached[state_id.index()], true) {
+            self.reached.push(state_id);
+        }
+    }
+
+    pub fn force_reset(&mut self, states: Vec<NfaStateId>) {
         self.state_ids = states;
     }
 
@@ -514,14 +623,14 @@ impl<'a> NfaCursor<'a> {
         (result, any_sep)
     }
 
-    fn raw_transitions(&self) -> impl Iterator<Item = (&CharacterSet, bool, i32, u32)> {
+    fn raw_transitions(&self) -> impl Iterator<Item = (&CharacterSet, bool, i32, NfaStateId)> {
         self.state_ids.iter().filter_map(move |id| {
             if let NfaState::Advance {
                 chars,
                 state_id,
                 precedence,
                 is_sep,
-            } = &self.nfa.states[*id as usize]
+            } = &self.nfa.states[id.index()]
             {
                 Some((chars, *is_sep, *precedence, *state_id))
             } else {
@@ -531,7 +640,7 @@ impl<'a> NfaCursor<'a> {
     }
 
     fn group_transitions<'b>(
-        iter: impl Iterator<Item = (&'b CharacterSet, bool, i32, u32)>,
+        iter: impl Iterator<Item = (&'b CharacterSet, bool, i32, NfaStateId)>,
     ) -> Vec<NfaTransition> {
         let mut result = Vec::<NfaTransition>::new();
         // Reuse a single CharacterSet buffer across iterations to avoid one
@@ -546,7 +655,7 @@ impl<'a> NfaCursor<'a> {
                 if !intersection.is_empty() {
                     let chars_is_empty = result[i].characters.is_empty();
                     let mut intersection_states = if chars_is_empty {
-                        mem::take(&mut result[i].states)
+                        std::mem::take(&mut result[i].states)
                     } else {
                         result[i].states.clone()
                     };
@@ -575,7 +684,7 @@ impl<'a> NfaCursor<'a> {
             }
             if !chars.is_empty() {
                 result.push(NfaTransition {
-                    characters: mem::take(&mut chars),
+                    characters: std::mem::take(&mut chars),
                     precedence: prec,
                     states: vec![state],
                     is_separator: is_sep,
@@ -586,11 +695,11 @@ impl<'a> NfaCursor<'a> {
         let mut i = 0;
         while i < result.len() {
             for j in 0..i {
-                if result[j].states == result[i].states
+                if NfaStateId::slices_eq(&result[j].states, &result[i].states)
                     && result[j].is_separator == result[i].is_separator
                     && result[j].precedence == result[i].precedence
                 {
-                    let characters = mem::take(&mut result[j].characters);
+                    let characters = std::mem::take(&mut result[j].characters);
                     result[j].characters = characters.add(&result[i].characters);
                     result.swap_remove(i);
                     i -= 1;
@@ -609,42 +718,13 @@ impl<'a> NfaCursor<'a> {
             if let NfaState::Accept {
                 variable_index,
                 precedence,
-            } = self.nfa.states[*state_id as usize]
+            } = self.nfa.states[state_id.index()]
             {
                 Some((variable_index, precedence))
             } else {
                 None
             }
         })
-    }
-
-    pub fn add_states(&mut self, new_state_ids: &mut Vec<u32>) {
-        let mut i = 0;
-        while i < new_state_ids.len() {
-            let state_id = new_state_ids[i];
-            let state = &self.nfa.states[state_id as usize];
-            if let NfaState::Split(left, right) = state {
-                let mut has_left = false;
-                let mut has_right = false;
-                for new_state_id in new_state_ids.iter() {
-                    if *new_state_id == *left {
-                        has_left = true;
-                    }
-                    if *new_state_id == *right {
-                        has_right = true;
-                    }
-                }
-                if !has_left {
-                    new_state_ids.push(*left);
-                }
-                if !has_right {
-                    new_state_ids.push(*right);
-                }
-            } else if let Err(i) = self.state_ids.binary_search(&state_id) {
-                self.state_ids.insert(i, state_id);
-            }
-            i += 1;
-        }
     }
 }
 
@@ -698,6 +778,25 @@ mod tests {
     }
 
     #[test]
+    fn test_adding_sorted_ranges() {
+        let expected = (0..4096).map(|i| (4 * i)..(4 * i + 2)).collect::<Vec<_>>();
+        let mut set = CharacterSet::empty();
+        for range in &expected {
+            set = set.add_range(
+                char::from_u32(range.start).unwrap(),
+                char::from_u32(range.end - 1).unwrap(),
+            );
+        }
+        assert_eq!(set.ranges, expected);
+
+        // A touching range must still merge with the tail, not be appended.
+        let end = expected.last().unwrap().end;
+        set = set.add_range(char::from_u32(end).unwrap(), char::MAX);
+        assert_eq!(set.range_count(), expected.len());
+        assert_eq!(set.ranges.last().unwrap().end, END);
+    }
+
+    #[test]
     fn test_adding_sets() {
         let set1 = CharacterSet::empty()
             .add_range('c', 'f')
@@ -725,19 +824,19 @@ mod tests {
                         characters: CharacterSet::empty().add_range('a', 'c'),
                         is_separator: false,
                         precedence: 0,
-                        states: vec![1],
+                        states: vec![NfaStateId(1)],
                     },
                     NfaTransition {
                         characters: CharacterSet::empty().add_range('d', 'f'),
                         is_separator: false,
                         precedence: 1,
-                        states: vec![1, 2],
+                        states: vec![NfaStateId(1), NfaStateId(2)],
                     },
                     NfaTransition {
                         characters: CharacterSet::empty().add_range('g', 'i'),
                         is_separator: false,
                         precedence: 1,
-                        states: vec![2],
+                        states: vec![NfaStateId(2)],
                     },
                 ],
             ),
@@ -754,19 +853,19 @@ mod tests {
                         characters: CharacterSet::empty().add_char('d'),
                         is_separator: false,
                         precedence: 0,
-                        states: vec![1, 2],
+                        states: vec![NfaStateId(1), NfaStateId(2)],
                     },
                     NfaTransition {
                         characters: CharacterSet::empty().add_char('f'),
                         is_separator: false,
                         precedence: 0,
-                        states: vec![1, 4],
+                        states: vec![NfaStateId(1), NfaStateId(4)],
                     },
                     NfaTransition {
                         characters: CharacterSet::empty().add_char('i'),
                         is_separator: false,
                         precedence: 0,
-                        states: vec![1, 3],
+                        states: vec![NfaStateId(1), NfaStateId(3)],
                     },
                     NfaTransition {
                         characters: CharacterSet::empty()
@@ -776,7 +875,7 @@ mod tests {
                             .add_range('j', 'z'),
                         is_separator: false,
                         precedence: 0,
-                        states: vec![1],
+                        states: vec![NfaStateId(1)],
                     },
                 ],
             ),
@@ -797,19 +896,19 @@ mod tests {
                     NfaTransition {
                         characters: CharacterSet::empty().add_char('0'),
                         precedence: 0,
-                        states: vec![1, 3],
+                        states: vec![NfaStateId(1), NfaStateId(3)],
                         is_separator: false,
                     },
                     NfaTransition {
                         characters: CharacterSet::empty().add_char('b'),
                         precedence: 0,
-                        states: vec![2],
+                        states: vec![NfaStateId(2)],
                         is_separator: false,
                     },
                     NfaTransition {
                         characters: CharacterSet::empty().add_char('c'),
                         precedence: 0,
-                        states: vec![4],
+                        states: vec![NfaStateId(4)],
                         is_separator: false,
                     },
                     NfaTransition {
@@ -818,7 +917,7 @@ mod tests {
                             .add_char('0')
                             .negate(),
                         precedence: 0,
-                        states: vec![3],
+                        states: vec![NfaStateId(3)],
                         is_separator: false,
                     },
                 ],
@@ -837,37 +936,37 @@ mod tests {
                     NfaTransition {
                         characters: CharacterSet::from_char('a'),
                         precedence: 0,
-                        states: vec![1, 3, 4],
+                        states: vec![NfaStateId(1), NfaStateId(3), NfaStateId(4)],
                         is_separator: false,
                     },
                     NfaTransition {
                         characters: CharacterSet::from_char('g'),
                         precedence: 0,
-                        states: vec![2, 3, 5, 6],
+                        states: vec![NfaStateId(2), NfaStateId(3), NfaStateId(5), NfaStateId(6)],
                         is_separator: false,
                     },
                     NfaTransition {
                         characters: CharacterSet::from_range('b', 'c'),
                         precedence: 0,
-                        states: vec![3, 4],
+                        states: vec![NfaStateId(3), NfaStateId(4)],
                         is_separator: false,
                     },
                     NfaTransition {
                         characters: CharacterSet::from_range('h', 'i'),
                         precedence: 0,
-                        states: vec![2, 3],
+                        states: vec![NfaStateId(2), NfaStateId(3)],
                         is_separator: false,
                     },
                     NfaTransition {
                         characters: CharacterSet::from_range('d', 'f'),
                         precedence: 0,
-                        states: vec![2, 4],
+                        states: vec![NfaStateId(2), NfaStateId(4)],
                         is_separator: false,
                     },
                     NfaTransition {
                         characters: CharacterSet::from_range('a', 'i').negate(),
                         precedence: 0,
-                        states: vec![2, 3, 4],
+                        states: vec![NfaStateId(2), NfaStateId(3), NfaStateId(4)],
                         is_separator: false,
                     },
                 ],
@@ -885,13 +984,13 @@ mod tests {
                     NfaTransition {
                         characters: CharacterSet::empty().add_char('b').add_char('e'),
                         precedence: 0,
-                        states: vec![2],
+                        states: vec![NfaStateId(2)],
                         is_separator: false,
                     },
                     NfaTransition {
                         characters: CharacterSet::empty().add_char('a').add_range('c', 'd'),
                         precedence: 0,
-                        states: vec![1],
+                        states: vec![NfaStateId(1)],
                         is_separator: false,
                     },
                 ],
@@ -900,11 +999,12 @@ mod tests {
 
         for (i, row) in table.iter().enumerate() {
             assert_eq!(
-                NfaCursor::group_transitions(
-                    row.0
-                        .iter()
-                        .map(|(chars, is_sep, prec, state)| (chars, *is_sep, *prec, *state))
-                ),
+                NfaCursor::group_transitions(row.0.iter().map(|(chars, is_sep, prec, id)| (
+                    chars,
+                    *is_sep,
+                    *prec,
+                    NfaStateId(*id)
+                ))),
                 row.1,
                 "row {i}",
             );
@@ -992,6 +1092,56 @@ mod tests {
                 intersection: CharacterSet::empty()
                     .add_range('c', 'e')
                     .add_range('h', 'i'),
+            },
+            // [       L       ]
+            //   [R1]    [R2]
+            Row {
+                left: CharacterSet::from_range('a', 'm'),
+                right: CharacterSet::empty()
+                    .add_range('c', 'd')
+                    .add_range('h', 'i'),
+                left_only: CharacterSet::empty()
+                    .add_range('a', 'b')
+                    .add_range('e', 'g')
+                    .add_range('j', 'm'),
+                right_only: CharacterSet::empty(),
+                intersection: CharacterSet::empty()
+                    .add_range('c', 'd')
+                    .add_range('h', 'i'),
+            },
+            // [L1] [L2] [L3] [L4] [L5]
+            // [R1]      [R2]
+            Row {
+                left: CharacterSet::empty()
+                    .add_range('a', 'b')
+                    .add_range('d', 'e')
+                    .add_range('g', 'h')
+                    .add_range('j', 'k')
+                    .add_range('m', 'n'),
+                right: CharacterSet::empty()
+                    .add_range('a', 'b')
+                    .add_range('g', 'h'),
+                left_only: CharacterSet::empty()
+                    .add_range('d', 'e')
+                    .add_range('j', 'k')
+                    .add_range('m', 'n'),
+                right_only: CharacterSet::empty(),
+                intersection: CharacterSet::empty()
+                    .add_range('a', 'b')
+                    .add_range('g', 'h'),
+            },
+            // [L1] [ L2 ]
+            //        [R]
+            Row {
+                left: CharacterSet::empty()
+                    .add_range('a', 'b')
+                    .add_range('d', 'f'),
+                right: CharacterSet::from_range('e', 'f'),
+                left_only: CharacterSet::empty()
+                    .add_range('a', 'b')
+                    .add_range('d', 'd'),
+                right_only: CharacterSet::empty(),
+                intersection: CharacterSet::from_range('e', 'f'),
             },
         ];
 

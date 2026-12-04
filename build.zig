@@ -22,12 +22,18 @@ pub fn build(b: *std.Build) !void {
         .name = "tree-sitter",
         .linkage = if (shared) .dynamic else .static,
         .root_module = tree_sitter,
+        .win32_module_definition = b.path(if (wasm) "lib/src/tree_sitter_wasm.def" else "lib/src/tree_sitter.def"),
     });
+
+    const flags: []const []const u8 = if (target.result.ofmt == .elf)
+        &.{ "-std=c11", "-fvisibility=hidden", "-fno-semantic-interposition" }
+    else
+        &.{ "-std=c11", "-fvisibility=hidden" };
 
     if (amalgamated) {
         tree_sitter.addCSourceFile(.{
             .file = b.path("lib/src/lib.c"),
-            .flags = &.{"-std=c11"},
+            .flags = flags,
         });
     } else {
         const files = try findSourceFiles(b, io);
@@ -35,7 +41,7 @@ pub fn build(b: *std.Build) !void {
         tree_sitter.addCSourceFiles(.{
             .root = b.path("lib/src"),
             .files = files,
-            .flags = &.{"-std=c11"},
+            .flags = flags,
         });
     }
 
@@ -130,7 +136,7 @@ pub fn wasmtimeDep(target: std.Target) []const u8 {
 fn findSourceFiles(b: *std.Build, io: std.Io) ![]const []const u8 {
     var sources: std.ArrayListUnmanaged([]const u8) = .empty;
 
-    var dir = try b.build_root.handle.openDir(io, "lib/src", .{ .iterate = true });
+    var dir = try b.root.openDir(io, "lib/src", .{ .iterate = true });
     var iter = dir.iterate();
     defer dir.close(io);
 

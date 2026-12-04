@@ -1,12 +1,86 @@
-use std::fs;
+use std::{fs, sync::mpsc};
 
 use streaming_iterator::StreamingIterator;
-use tree_sitter::{Parser, Query, QueryCursor, WasmError, WasmErrorKind, WasmStore};
+use tree_sitter::{
+    Language, LogType, Parser, Query, QueryCursor, WasmError, WasmErrorKind, WasmStore,
+};
 
 use crate::tests::helpers::{
     allocations,
-    fixtures::{ENGINE, WASM_DIR, get_test_fixture_language_wasm},
+    fixtures::{ENGINE, WASM_DIR, get_language, get_test_fixture_language_wasm},
 };
+
+fn assert_language_eq(wasm: &Language, native: &Language) {
+    assert_eq!(wasm.abi_version(), native.abi_version(), "ABI version");
+    assert_eq!(wasm.name(), native.name(), "language name");
+    let metadata = |language: &Language| {
+        language
+            .metadata()
+            .map(|m| (m.major_version, m.minor_version, m.patch_version))
+    };
+    assert_eq!(metadata(wasm), metadata(native), "language metadata");
+    assert_eq!(
+        wasm.node_kind_count(),
+        native.node_kind_count(),
+        "node kind count"
+    );
+    assert_eq!(
+        wasm.parse_state_count(),
+        native.parse_state_count(),
+        "parse state count"
+    );
+    assert_eq!(wasm.field_count(), native.field_count(), "field count");
+
+    for symbol in 0..native.node_kind_count() {
+        let symbol = symbol as u16;
+        assert_eq!(
+            (
+                wasm.node_kind_for_id(symbol),
+                wasm.node_kind_is_named(symbol),
+                wasm.node_kind_is_visible(symbol),
+                wasm.node_kind_is_supertype(symbol),
+            ),
+            (
+                native.node_kind_for_id(symbol),
+                native.node_kind_is_named(symbol),
+                native.node_kind_is_visible(symbol),
+                native.node_kind_is_supertype(symbol),
+            ),
+            "node kind {symbol}",
+        );
+        let name = native.node_kind_for_id(symbol).unwrap();
+        for named in [false, true] {
+            assert_eq!(
+                wasm.id_for_node_kind(name, named),
+                native.id_for_node_kind(name, named),
+                "symbol lookup for {name:?}, named={named}",
+            );
+        }
+    }
+
+    for field in 0..=native.field_count() {
+        let field = field as u16;
+        let name = native.field_name_for_id(field);
+        assert_eq!(wasm.field_name_for_id(field), name, "field {field}");
+        if let Some(name) = name {
+            assert_eq!(
+                wasm.field_id_for_name(name),
+                native.field_id_for_name(name),
+                "field lookup for {name:?}"
+            );
+        }
+    }
+
+    assert_eq!(wasm.supertypes(), native.supertypes(), "supertypes");
+    for &supertype in native.supertypes() {
+        assert_eq!(
+            wasm.subtypes_for_supertype(supertype),
+            native.subtypes_for_supertype(supertype),
+            "subtypes for {:?}",
+            native.node_kind_for_id(supertype),
+        );
+    }
+}
 
 #[test]
 fn test_wasm_stdlib_symbols() {
@@ -33,9 +107,11 @@ fn test_load_wasm_ruby_language() {
         let mut store = WasmStore::new(&ENGINE).unwrap();
         let mut parser = Parser::new();
         let wasm = fs::read(WASM_DIR.join("tree-sitter-ruby.wasm")).unwrap();
-        let language = store.load_language("ruby", &wasm).unwrap();
+        let wasm_language = store.load_language("ruby", &wasm).unwrap();
+        let native_language = get_language("ruby");
+        assert_language_eq(&wasm_language, &native_language);
         parser.set_wasm_store(store).unwrap();
-        parser.set_language(&language).unwrap();
+        parser.set_language(&wasm_language).unwrap();
         let tree = parser.parse("class A; end", None).unwrap();
         assert_eq!(
             tree.root_node().to_sexp(),
@@ -50,9 +126,11 @@ fn test_load_wasm_html_language() {
         let mut store = WasmStore::new(&ENGINE).unwrap();
         let mut parser = Parser::new();
         let wasm = fs::read(WASM_DIR.join("tree-sitter-html.wasm")).unwrap();
-        let language = store.load_language("html", &wasm).unwrap();
+        let wasm_language = store.load_language("html", &wasm).unwrap();
+        let native_language = get_language("html");
+        assert_language_eq(&wasm_language, &native_language);
         parser.set_wasm_store(store).unwrap();
-        parser.set_language(&language).unwrap();
+        parser.set_language(&wasm_language).unwrap();
         let tree = parser
             .parse("<div><span></span><p></p></div>", None)
             .unwrap();
@@ -69,9 +147,11 @@ fn test_load_wasm_rust_language() {
         let mut store = WasmStore::new(&ENGINE).unwrap();
         let mut parser = Parser::new();
         let wasm = fs::read(WASM_DIR.join("tree-sitter-rust.wasm")).unwrap();
-        let language = store.load_language("rust", &wasm).unwrap();
+        let wasm_language = store.load_language("rust", &wasm).unwrap();
+        let native_language = get_language("rust");
+        assert_language_eq(&wasm_language, &native_language);
         parser.set_wasm_store(store).unwrap();
-        parser.set_language(&language).unwrap();
+        parser.set_language(&wasm_language).unwrap();
         let tree = parser.parse("fn main() {}", None).unwrap();
         assert_eq!(
             tree.root_node().to_sexp(),
@@ -86,9 +166,11 @@ fn test_load_wasm_javascript_language() {
         let mut store = WasmStore::new(&ENGINE).unwrap();
         let mut parser = Parser::new();
         let wasm = fs::read(WASM_DIR.join("tree-sitter-javascript.wasm")).unwrap();
-        let language = store.load_language("javascript", &wasm).unwrap();
+        let wasm_language = store.load_language("javascript", &wasm).unwrap();
+        let native_language = get_language("javascript");
+        assert_language_eq(&wasm_language, &native_language);
         parser.set_wasm_store(store).unwrap();
-        parser.set_language(&language).unwrap();
+        parser.set_language(&wasm_language).unwrap();
         let tree = parser.parse("const a = b\nconst c = d", None).unwrap();
         assert_eq!(
             tree.root_node().to_sexp(),
@@ -103,9 +185,11 @@ fn test_load_wasm_python_language() {
         let mut store = WasmStore::new(&ENGINE).unwrap();
         let mut parser = Parser::new();
         let wasm = fs::read(WASM_DIR.join("tree-sitter-python.wasm")).unwrap();
-        let language = store.load_language("python", &wasm).unwrap();
+        let wasm_language = store.load_language("python", &wasm).unwrap();
+        let native_language = get_language("python");
+        assert_language_eq(&wasm_language, &native_language);
         parser.set_wasm_store(store).unwrap();
-        parser.set_language(&language).unwrap();
+        parser.set_language(&wasm_language).unwrap();
         let tree = parser.parse("a = b\nc = d", None).unwrap();
         assert_eq!(
             tree.root_node().to_sexp(),
@@ -124,6 +208,52 @@ fn test_load_fixture_language_wasm() {
         parser.set_language(&language).unwrap();
         let tree = parser.parse("hello", None).unwrap();
         assert_eq!(tree.root_node().to_sexp(), "(document (zero_width))");
+    });
+}
+
+#[test]
+fn test_wasm_scanner_logging() {
+    allocations::record(|| {
+        let mut parser = Parser::new();
+        parser
+            .set_wasm_store(WasmStore::new(&ENGINE).unwrap())
+            .unwrap();
+        parser
+            .set_language(&get_test_fixture_language_wasm("external_tokens"))
+            .unwrap();
+        let source = "x + %(sup (external) scanner?)";
+
+        // The scanner calls `lexer->log` whether or not a logger is set.
+        let tree = parser.parse(source, None).unwrap();
+        assert!(!tree.root_node().has_error());
+
+        let (sender, receiver) = mpsc::channel();
+        parser.set_logger(Some(Box::new(move |log_type, message| {
+            if log_type == LogType::Lex
+                && (message == "failed to format log message"
+                    || message.starts_with("Found a percent string")
+                    || message.starts_with("Lengths:"))
+            {
+                sender.send(message.to_owned()).unwrap();
+            }
+        })));
+
+        // Messages that can't be formatted are logged as placeholders, without
+        // failing the parse.
+        let logged_tree = parser.parse(source, None).unwrap();
+        assert_eq!(
+            logged_tree.root_node().to_sexp(),
+            tree.root_node().to_sexp()
+        );
+        assert_eq!(
+            receiver.try_iter().collect::<Vec<_>>(),
+            [
+                "failed to format log message",
+                "failed to format log message",
+                "Found a percent string delimited by '(' and ')'",
+                "Lengths: -1 2 -3 -17179869184 5, widths: [7   ] [ab]",
+            ]
+        );
     });
 }
 
@@ -385,5 +515,20 @@ fn test_wasm_oom() {
             tree.root_node().to_sexp(),
             "(document (element (start_tag (tag_name)) (text) (end_tag (tag_name))))"
         );
+    });
+}
+
+#[test]
+fn test_lookahead_iterator_outlives_wasm_language() {
+    allocations::record(|| {
+        let mut store = WasmStore::new(&ENGINE).unwrap();
+        let wasm = fs::read(WASM_DIR.join("tree-sitter-ruby.wasm")).unwrap();
+        let language = store.load_language("ruby", &wasm).unwrap();
+
+        let mut lookahead = language.lookahead_iterator(0).unwrap();
+        drop(language);
+
+        // The iterator retains the language, so the names are still live.
+        assert!(lookahead.iter_names().count() > 0);
     });
 }

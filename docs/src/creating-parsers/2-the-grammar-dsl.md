@@ -20,20 +20,19 @@ DSL through the `RustRegex` class. Simply pass your regex pattern as a string:
   accepts a single pattern string. While it doesn't support separate flags, you can use inline flags within the pattern
   itself. For more details about Rust's regex syntax and capabilities, check out the [Rust regex documentation][rust regex].
 
-  ```admonish note 
-  Only a subset of the Regex engine is actually supported. This is due to certain features like lookahead and lookaround
-  assertions not being feasible to use in an LR(1) grammar, as well as certain flags being unnecessary for tree-sitter. However,
-  plenty of features are supported by default:
-
-  - Character classes
-  - Character ranges
-  - Character sets
-  - Quantifiers
-  - Alternation
-  - Grouping
-  - Unicode character escapes
-  - Unicode property escapes
-  ```
+  > [!NOTE]
+  > Only a subset of the Regex engine is actually supported. This is due to certain features like lookahead and lookaround
+  > assertions not being feasible to use in an LR(1) grammar, as well as certain flags being unnecessary for tree-sitter. However,
+  > plenty of features are supported by default:
+  >
+  > - Character classes
+  > - Character ranges
+  > - Character sets
+  > - Quantifiers
+  > - Alternation
+  > - Grouping
+  > - Unicode character escapes
+  > - Unicode property escapes
 
 - **Sequences : `seq(rule1, rule2, ...)`** — This function creates a rule that matches any number of other rules, one after
 another. It is analogous to simply writing multiple symbols next to each other in [EBNF notation][ebnf].
@@ -45,7 +44,9 @@ rules. The order of the arguments does not matter. This is analogous to the `|` 
 It is analogous to the `{x}` (curly brace) syntax in EBNF notation.
 
 - **Repetitions : `repeat1(rule)`** — This function creates a rule that matches *one-or-more* occurrences of a given rule.
-The previous `repeat` rule is implemented in `repeat1` but is included because it is very commonly used.
+The previous `repeat` rule is implemented in `repeat1` but is included because it is very commonly used. The repeated
+rule cannot match the empty string, even through a token that can, like `/a*/`, or the parser could match it over and
+over at the same position.
 
 - **Options : `optional(rule)`** — This function creates a rule that matches *zero or one* occurrence of a given rule.
 It is analogous to the `[x]` (square bracket) syntax in EBNF notation.
@@ -100,6 +101,12 @@ rule. In the resulting syntax tree, you can then use that field name to access s
 - **Reserved Keywords : `reserved(wordset, rule)`**  — This function will override the global reserved word set with the
 one passed into the `wordset` parameter. This is useful for contextual keywords, such as `if` in JavaScript, which cannot
 be used as a variable name in most contexts, but can be used as a property name.
+
+- **End of Input : `eof()`** — This function creates a rule that matches the end of the input, without consuming any
+characters. It may only appear as the final symbol of a rule, and is useful when a rule should match either an explicit
+terminator (such as a newline) or the end of the file. Choice branches where other symbols follow `eof()` can never
+match, so they are dropped, and `eof()` is not allowed inside `token()`. A nonterminal extra cannot end with `eof()`, even
+via another rule, because the parser ends an extra without looking at the next token.
 
 In addition to the `name` and `rules` fields, grammars have a few other optional public fields that influence the behavior
 of the parser. Each of these fields is a function that accepts the grammar object (`$`) as its only parameter, like the

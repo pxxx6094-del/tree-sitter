@@ -1,26 +1,35 @@
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, VecDeque},
-    hash::BuildHasherDefault,
+    hash::{BuildHasher as _, BuildHasherDefault},
+    num::NonZeroU32,
 };
 
-use indexmap::{IndexMap, map::Entry};
-use log::warn;
-use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
+use hashbrown::{HashTable, hash_table};
+use indexmap::{
+    IndexMap,
+    map::{Entry, RawEntryApiV1, raw_entry_v1::RawEntryMut},
+};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::{
+    SymbolIndexer,
     item::{ParseItem, ParseItemSet, ParseItemSetCore, ParseItemSetEntry},
     item_set_builder::ParseItemSetBuilder,
 };
 use crate::{
+    Diagnostic,
+    build_tables::item::{LookaheadSetPool, START_PRODUCTION_ID, prec_display},
     grammars::{LexicalGrammar, PrecedenceEntry, ReservedWordSetId, SyntaxGrammar, VariableType},
     node_types::VariableInfo,
-    rules::{Associativity, Precedence, Symbol, SymbolType, TokenSet},
+    rules::{Associativity, NonTerminalIndex, Precedence, Symbol, SymbolView, TokenSet},
+    strpool::StrPool,
     tables::{
-        FieldLocation, GotoAction, ParseAction, ParseState, ParseStateId, ParseTable,
-        ParseTableEntry, ProductionInfo, ProductionInfoId,
+        ActionList, ActionListId, ActionListPool, FieldLocation, GotoAction, NonterminalEntries,
+        ParseAction, ParseState, ParseStateId, ParseTable, ParseTableEntry, ProductionInfo,
+        ProductionInfoId, TerminalEntries,
     },
 };
 
@@ -28,16 +37,180 @@ use crate::{
 // sequence of symbols that could lead to that parse state.
 type SymbolSequence = Vec<Symbol>;
 
-type AuxiliarySymbolSequence = Vec<AuxiliarySymbolInfo>;
-pub type ParseStateInfo<'a> = (SymbolSequence, ParseItemSet<'a>);
+/// Index into [`AuxiliarySymbolContexts::contexts`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AuxiliaryContextId(NonZeroU32);
 
-#[derive(Clone, PartialEq)]
-struct AuxiliarySymbolInfo {
-    auxiliary_symbol: Symbol,
-    parent_symbols: Vec<Symbol>,
+impl AuxiliaryContextId {
+    /// Inverse of [`Self::index`].
+    const fn from_index(index: usize) -> Self {
+        Self(NonZeroU32::new(index as u32 + 1).unwrap())
+    }
+
+    /// Dense 0-based index (ids are 1-based).
+    const fn index(self) -> usize {
+        self.0.get() as usize - 1
+    }
 }
 
-#[derive(Debug, Default)]
+/// Index into [`AuxiliarySymbolContexts::parent_sets`].
+#[derive(Clone, Copy)]
+struct AuxiliaryParentSetId(u32);
+
+/// For conflict reporting, each parse state is associated with the auxiliary (repeat)
+/// symbols in progress along the path to that state, and their parents: the non-auxiliary
+/// rules that were using them. Auxiliary symbols can't be named in the grammar's
+/// `conflicts`, so a conflict inside a repeat rule is reported in terms of its parents.
+///
+/// A state's context only holds the auxiliary symbols at a dot in that state, and links
+/// to its predecessor: the context of the state that first led to it. Successor states
+/// share a context, and a lookup follows the predecessors back to the most recent state
+/// that used the symbol.
+#[derive(Default)]
+struct AuxiliarySymbolContexts {
+    /// Indexed by [`AuxiliaryContextId::index`].
+    contexts: Vec<AuxiliaryContext>,
+    /// Every context's (auxiliary symbol, parent set) pairs.
+    entries: Vec<(NonTerminalIndex, AuxiliaryParentSetId)>,
+    /// Symbols of every distinct parent set, concatenated in intern order.
+    parent_symbols: Vec<Symbol>,
+    /// Each parent set's slice of `parent_symbols`, indexed by [`AuxiliaryParentSetId`].
+    parent_sets: Vec<AuxiliaryParentSet>,
+    /// [`AuxiliaryParentSetId`]s of every distinct parent set.
+    parent_set_ids: HashTable<AuxiliaryParentSetId>,
+}
+
+/// One state's slice of [`AuxiliarySymbolContexts::entries`], and its predecessor.
+struct AuxiliaryContext {
+    predecessor: Option<AuxiliaryContextId>,
+    start: u32,
+    len: u32,
+}
+
+/// One parent set's slice of [`AuxiliarySymbolContexts::parent_symbols`].
+#[derive(Clone, Copy)]
+struct AuxiliaryParentSet {
+    start: u32,
+    len: u32,
+}
+
+impl AuxiliarySymbolContexts {
+    /// Adds the context of a state whose predecessor is `predecessor`. `uses` pairs each
+    /// auxiliary symbol at a dot in the state with the rule of an item using it. Auxiliary
+    /// rules aren't parents, but a symbol used only by auxiliary rules still gets an (empty)
+    /// entry, which hides any earlier one.
+    fn push(
+        &mut self,
+        grammar: &SyntaxGrammar,
+        predecessor: Option<AuxiliaryContextId>,
+        mut uses: Vec<(NonTerminalIndex, NonTerminalIndex)>,
+    ) -> Option<AuxiliaryContextId> {
+        if uses.is_empty() {
+            return predecessor;
+        }
+        uses.sort_unstable();
+        uses.dedup();
+        let start = self.entries.len() as u32;
+        let mut parents = Vec::new();
+        for group in uses.chunk_by(|a, b| a.0 == b.0) {
+            parents.clear();
+            parents.extend(
+                group
+                    .iter()
+                    .filter(|(_, parent)| !grammar.variables[usize::from(*parent)].is_auxiliary())
+                    .map(|&(_, parent)| Symbol::from(parent)),
+            );
+            let parent_set = self.intern(&parents);
+            let symbol = group[0].0;
+            self.entries.push((symbol, parent_set));
+        }
+        let id = AuxiliaryContextId::from_index(self.contexts.len());
+        self.contexts.push(AuxiliaryContext {
+            predecessor,
+            start,
+            len: self.entries.len() as u32 - start,
+        });
+        Some(id)
+    }
+
+    /// Returns the parents of `symbol` in the most recent state that had it at a dot, along
+    /// the path to the state whose context is `context`.
+    fn parents(
+        &self,
+        mut context: Option<AuxiliaryContextId>,
+        symbol: NonTerminalIndex,
+    ) -> Option<&[Symbol]> {
+        while let Some(id) = context {
+            let AuxiliaryContext {
+                predecessor,
+                start,
+                len,
+            } = self.contexts[id.index()];
+            let entries = &self.entries[start as usize..(start + len) as usize];
+            if let Some(&(_, parent_set)) = entries.iter().find(|(s, _)| *s == symbol) {
+                return Some(Self::parent_set(
+                    &self.parent_symbols,
+                    &self.parent_sets,
+                    parent_set,
+                ));
+            }
+            context = predecessor;
+        }
+        None
+    }
+
+    /// Returns the id of the parent set `parents`, interning it if it's new.
+    fn intern(&mut self, parents: &[Symbol]) -> AuxiliaryParentSetId {
+        let Self {
+            parent_symbols,
+            parent_sets,
+            parent_set_ids,
+            ..
+        } = self;
+        let hash = FxBuildHasher.hash_one(parents);
+        match parent_set_ids.entry(
+            hash,
+            |&id| Self::parent_set(parent_symbols, parent_sets, id) == parents,
+            |&id| FxBuildHasher.hash_one(Self::parent_set(parent_symbols, parent_sets, id)),
+        ) {
+            hash_table::Entry::Occupied(entry) => *entry.get(),
+            hash_table::Entry::Vacant(entry) => {
+                let id = AuxiliaryParentSetId(parent_sets.len() as u32);
+                parent_sets.push(AuxiliaryParentSet {
+                    start: parent_symbols.len() as u32,
+                    len: parents.len() as u32,
+                });
+                parent_symbols.extend_from_slice(parents);
+                entry.insert(id);
+                id
+            }
+        }
+    }
+
+    fn parent_set<'a>(
+        parent_symbols: &'a [Symbol],
+        parent_sets: &[AuxiliaryParentSet],
+        id: AuxiliaryParentSetId,
+    ) -> &'a [Symbol] {
+        let AuxiliaryParentSet { start, len } = parent_sets[id.0 as usize];
+        &parent_symbols[start as usize..(start + len) as usize]
+    }
+}
+
+pub struct ParseStateInfo<'a> {
+    pub preceding_symbols_by_id: Vec<SymbolSequence>,
+    item_sets_by_ids: IndexMap<ParseItemSet<'a>, ParseStateId, BuildHasherDefault<FxHasher>>,
+    pub lookaheads: LookaheadSetPool,
+}
+
+impl<'a> ParseStateInfo<'a> {
+    #[must_use]
+    pub fn item_set(&self, id: ParseStateId) -> &ParseItemSet<'a> {
+        self.item_sets_by_ids.get_index(id as usize).unwrap().0
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 struct ReductionInfo {
     precedence: Precedence,
     symbols: Vec<Symbol>,
@@ -46,9 +219,107 @@ struct ReductionInfo {
     has_non_assoc: bool,
 }
 
+impl ReductionInfo {
+    /// Resets this to the default, keeping the `symbols` buffer.
+    fn clear(&mut self) {
+        self.symbols.clear();
+        *self = Self {
+            symbols: std::mem::take(&mut self.symbols),
+            ..Self::default()
+        };
+    }
+}
+
+/// The reductions on each lookahead of the state that `add_actions` is working on.
+struct ReductionInfos {
+    /// Gives each lookahead its slot in `infos`.
+    indexer: SymbolIndexer,
+    /// Each lookahead's reductions, by [`SymbolIndexer::index`]. Only the lookaheads with a
+    /// reduction in the current state are up to date: `add_actions` clears a lookahead's info at
+    /// its first reduction in each state.
+    infos: Vec<ReductionInfo>,
+}
+
+impl ReductionInfos {
+    fn new(indexer: SymbolIndexer) -> Self {
+        Self {
+            indexer,
+            infos: vec![ReductionInfo::default(); indexer.token_count() as usize],
+        }
+    }
+
+    /// The reductions on `lookahead`.
+    fn get(&self, lookahead: Symbol) -> &ReductionInfo {
+        &self.infos[self.indexer.index(lookahead)]
+    }
+
+    /// The reductions on `lookahead`, to update.
+    fn get_mut(&mut self, lookahead: Symbol) -> &mut ReductionInfo {
+        &mut self.infos[self.indexer.index(lookahead)]
+    }
+}
+
+/// The item sets of a state's successors, one for each symbol that follows a dot in the state.
+struct SuccessorSets<'a> {
+    /// Gives each symbol its slot in `sets`.
+    indexer: SymbolIndexer,
+    /// Each symbol's successor item set, by [`SymbolIndexer::index`].
+    sets: Vec<Option<ParseItemSet<'a>>>,
+    /// The symbols that have a set in `sets`, in the order their sets were added.
+    symbols: Vec<Symbol>,
+    /// Empty item sets to build successors in, so that most successors don't allocate.
+    pool: Vec<ParseItemSet<'a>>,
+}
+
+impl<'a> SuccessorSets<'a> {
+    /// The capacity of the largest item set `pool` keeps.
+    const MAX_POOLED_CAPACITY: usize = 256;
+
+    fn new(indexer: SymbolIndexer) -> Self {
+        Self {
+            indexer,
+            sets: vec![None; indexer.symbol_count() as usize],
+            symbols: Vec::new(),
+            pool: Vec::new(),
+        }
+    }
+
+    /// The item set of the successor after `symbol`, added if it's new.
+    fn item_set(&mut self, symbol: Symbol) -> &mut ParseItemSet<'a> {
+        let slot = &mut self.sets[self.indexer.index(symbol)];
+        if slot.is_none() {
+            self.symbols.push(symbol);
+        }
+        slot.get_or_insert_with(|| self.pool.pop().unwrap_or_default())
+    }
+
+    /// Takes the sets out in symbol order, leaving this empty for the next state.
+    fn take_all(&mut self) -> Vec<(Symbol, ParseItemSet<'a>)> {
+        self.symbols.sort_unstable();
+        self.symbols
+            .drain(..)
+            .map(|symbol| {
+                // INVARIANT: every symbol in `symbols` has a set
+                let set = self.sets[self.indexer.index(symbol)].take().unwrap();
+                (symbol, set)
+            })
+            .collect()
+    }
+
+    /// Takes back the sets from [`Self::take_all`], to build later successors in.
+    fn recycle(&mut self, sets: Vec<(Symbol, ParseItemSet<'a>)>) {
+        for (_, mut set) in sets {
+            if set.entries.capacity() <= Self::MAX_POOLED_CAPACITY {
+                set.entries.clear();
+                self.pool.push(set);
+            }
+        }
+    }
+}
+
 struct ParseStateQueueEntry {
     state_id: ParseStateId,
-    preceding_auxiliary_symbols: AuxiliarySymbolSequence,
+    preceding_auxiliary_context: Option<AuxiliaryContextId>,
 }
 
 struct ParseTableBuilder<'a> {
@@ -56,61 +327,81 @@ struct ParseTableBuilder<'a> {
     syntax_grammar: &'a SyntaxGrammar,
     lexical_grammar: &'a LexicalGrammar,
     variable_info: &'a [VariableInfo],
-    core_ids_by_core: FxHashMap<ParseItemSetCore<'a>, usize>,
+    core_ids_by_core: FxHashMap<ParseItemSetCore<'a>, u32>,
     state_ids_by_item_set: IndexMap<ParseItemSet<'a>, ParseStateId, BuildHasherDefault<FxHasher>>,
-    parse_state_info_by_id: Vec<ParseStateInfo<'a>>,
+    preceding_symbols_by_id: Vec<SymbolSequence>,
+    production_info_ids_by_prod_id: Vec<Option<ProductionInfoId>>,
     parse_state_queue: VecDeque<ParseStateQueueEntry>,
-    non_terminal_extra_states: Vec<(Symbol, usize)>,
+    auxiliary_contexts: AuxiliarySymbolContexts,
+    non_terminal_extra_states: Vec<(Symbol, ParseStateId)>,
     actual_conflicts: FxHashSet<Vec<Symbol>>,
     parse_table: ParseTable,
+    /// The pool index of each action list interned into `parse_table` so far.
+    action_list_ids: FxHashMap<ActionList, u32>,
+    str_pool: &'a StrPool,
+    /// Scratch for `add_actions`: The terminal entries of the state it's working on. They are
+    /// interned into the table once the state is complete.
+    terminal_entries: IndexMap<Symbol, ParseTableEntry, BuildHasherDefault<FxHasher>>,
+    /// Scratch for `add_actions`: The successor item sets of the state currently being built.
+    successor_sets: SuccessorSets<'a>,
+    /// Scratch for `add_actions`: The reductions on each lookahead of the state currently being
+    /// built.
+    reduction_infos: ReductionInfos,
 }
 
 pub type BuildTableResult<T> = Result<T, ParseTableBuilderError>;
 
-#[derive(Debug, Error, Serialize, Deserialize)]
+#[derive(Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ParseTableBuilderError {
     #[error("Unresolved conflict for symbol sequence:\n\n{0}")]
-    Conflict(#[from] ConflictError),
+    Conflict(Box<ConflictError>),
     #[error("Extra rules must have unambiguous endings. Conflicting rules: {0}")]
     AmbiguousExtra(#[from] AmbiguousExtraError),
     #[error(
         "The non-terminal rule `{0}` is used in a non-terminal `extra` rule, which is not allowed."
     )]
-    ImproperNonTerminalExtra(String),
+    ImproperNonTerminalExtra(Box<str>),
     #[error("State count `{0}` exceeds the max value {max}.", max=u16::MAX)]
     StateCount(usize),
 }
 
-#[derive(Default, Debug, Serialize, Error, Deserialize)]
+impl From<ConflictError> for ParseTableBuilderError {
+    fn from(error: ConflictError) -> Self {
+        Self::Conflict(Box::new(error))
+    }
+}
+
+#[derive(Default, Debug, Serialize, Error, Deserialize, PartialEq, Eq)]
 pub struct ConflictError {
-    pub symbol_sequence: Vec<String>,
-    pub conflicting_lookahead: String,
+    pub symbol_sequence: Box<[Box<str>]>,
+    pub conflicting_lookahead: Box<str>,
     pub possible_interpretations: Vec<Interpretation>,
     pub possible_resolutions: Vec<Resolution>,
 }
 
-#[derive(Default, Debug, Serialize, Error, Deserialize)]
+#[derive(Default, Debug, Serialize, Error, Deserialize, PartialEq, Eq)]
 pub struct Interpretation {
-    pub preceding_symbols: Vec<String>,
-    pub variable_name: String,
-    pub production_step_symbols: Vec<String>,
+    pub preceding_symbols: Box<[Box<str>]>,
+    pub variable_name: Box<str>,
+    pub production_step_symbols: Box<[Box<str>]>,
     pub step_index: u32,
     pub done: bool,
-    pub conflicting_lookahead: String,
-    pub precedence: Option<String>,
-    pub associativity: Option<String>,
+    pub conflicting_lookahead: Box<str>,
+    pub precedence: Option<Box<str>>,
+    pub associativity: Option<Box<str>>,
+    pub requires_eof_lookahead: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Resolution {
-    Precedence { symbols: Vec<String> },
-    Associativity { symbols: Vec<String> },
-    AddConflict { symbols: Vec<String> },
+    Precedence { symbols: Box<[Box<str>]> },
+    Associativity { symbols: Box<[Box<str>]> },
+    AddConflict { symbols: Box<[Box<str>]> },
 }
 
-#[derive(Debug, Serialize, Deserialize, Error)]
+#[derive(Debug, Serialize, Deserialize, Error, PartialEq, Eq)]
 pub struct AmbiguousExtraError {
-    pub parent_symbols: Vec<String>,
+    pub parent_symbols: Box<[Box<str>]>,
 }
 
 impl std::fmt::Display for ConflictError {
@@ -126,16 +417,21 @@ impl std::fmt::Display for ConflictError {
             .iter()
             .map(|i| {
                 let line = i.to_string();
-                let prec_line = if let (Some(precedence), Some(associativity)) =
-                    (&i.precedence, &i.associativity)
-                {
-                    Some(format!(
+                let mut annotations = Vec::new();
+                if let (Some(precedence), Some(associativity)) = (&i.precedence, &i.associativity) {
+                    annotations.push(format!(
                         "(precedence: {precedence}, associativity: {associativity})",
-                    ))
+                    ));
+                } else if let Some(precedence) = &i.precedence {
+                    annotations.push(format!("(precedence: {precedence})"));
+                }
+                if i.requires_eof_lookahead {
+                    annotations.push("(reduces only at end of input)".to_string());
+                }
+                let prec_line = if annotations.is_empty() {
+                    None
                 } else {
-                    i.precedence
-                        .as_ref()
-                        .map(|precedence| format!("(precedence: {precedence})"))
+                    Some(annotations.join("  "))
                 };
 
                 (line, prec_line)
@@ -244,7 +540,9 @@ impl<'a> ParseTableBuilder<'a> {
         lexical_grammar: &'a LexicalGrammar,
         item_set_builder: ParseItemSetBuilder<'a>,
         variable_info: &'a [VariableInfo],
+        str_pool: &'a StrPool,
     ) -> Self {
+        let symbol_indexer = SymbolIndexer::new(syntax_grammar, lexical_grammar);
         Self {
             syntax_grammar,
             lexical_grammar,
@@ -253,155 +551,187 @@ impl<'a> ParseTableBuilder<'a> {
             non_terminal_extra_states: Vec::new(),
             state_ids_by_item_set: IndexMap::default(),
             core_ids_by_core: FxHashMap::default(),
-            parse_state_info_by_id: Vec::new(),
+            preceding_symbols_by_id: Vec::new(),
+            production_info_ids_by_prod_id: vec![None; syntax_grammar.productions.len()],
             parse_state_queue: VecDeque::new(),
+            auxiliary_contexts: AuxiliarySymbolContexts::default(),
             actual_conflicts: syntax_grammar.expected_conflicts.iter().cloned().collect(),
             parse_table: ParseTable {
                 states: Vec::new(),
+                action_lists: ActionListPool::default(),
                 symbols: Vec::new(),
                 external_lex_states: Vec::new(),
                 production_infos: Vec::new(),
                 max_aliased_production_length: 1,
             },
+            action_list_ids: FxHashMap::default(),
+            str_pool,
+            terminal_entries: IndexMap::default(),
+            successor_sets: SuccessorSets::new(symbol_indexer),
+            reduction_infos: ReductionInfos::new(symbol_indexer),
         }
     }
 
-    fn build(mut self) -> BuildTableResult<(ParseTable, Vec<ParseStateInfo<'a>>)> {
+    fn build(
+        mut self,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> BuildTableResult<(ParseTable, ParseStateInfo<'a>)> {
         // Ensure that the empty alias sequence has index 0.
         self.parse_table
             .production_infos
             .push(ProductionInfo::default());
 
         // Add the error state at index 0.
-        self.add_parse_state(&Vec::new(), &Vec::new(), ParseItemSet::default());
+        self.add_parse_state(&Vec::new(), None, &ParseItemSet::default());
 
         // Add the starting state at index 1.
+        let end_lookaheads = self.item_set_builder.lookaheads.singleton(Symbol::End);
         self.add_parse_state(
             &Vec::new(),
-            &Vec::new(),
-            ParseItemSet {
+            None,
+            &ParseItemSet {
                 entries: vec![ParseItemSetEntry {
-                    item: ParseItem::start(),
-                    lookaheads: std::iter::once(Symbol::end()).collect(),
+                    item: ParseItem::start(self.item_set_builder.key_map),
+                    lookaheads: end_lookaheads,
                     following_reserved_word_set: ReservedWordSetId::default(),
                 }],
             },
         );
 
         // Compute the possible item sets for non-terminal extras.
-        let mut non_terminal_extra_item_sets_by_first_terminal = BTreeMap::new();
+        let mut non_terminal_extra_item_sets_by_first_terminal =
+            BTreeMap::<Symbol, ParseItemSet<'a>>::new();
         for extra_non_terminal in self
             .syntax_grammar
             .extra_symbols
             .iter()
-            .filter(|s| s.is_non_terminal())
+            .filter_map(|s| s.non_terminal_index())
         {
-            let variable = &self.syntax_grammar.variables[extra_non_terminal.index];
-            for production in &variable.productions {
-                non_terminal_extra_item_sets_by_first_terminal
+            let extra_index = extra_non_terminal;
+            for prod_id in self
+                .syntax_grammar
+                .variable_prod_ids(usize::from(extra_index))
+            {
+                let production = self.syntax_grammar.production(prod_id);
+                let entry = non_terminal_extra_item_sets_by_first_terminal
                     .entry(production.first_symbol().unwrap())
-                    .or_insert_with(ParseItemSet::default)
+                    .or_default()
                     .insert(ParseItem {
-                        variable_index: extra_non_terminal.index as u32,
-                        production,
+                        variable_index: extra_index.into(),
+                        prod_id,
                         step_index: 1,
+                        keys: self.item_set_builder.key_map.keys_for(prod_id),
                         has_preceding_inherited_fields: false,
-                    })
+                    });
+                entry.lookaheads = self
+                    .item_set_builder
                     .lookaheads
-                    .insert(Symbol::end_of_nonterminal_extra());
+                    .insert(entry.lookaheads, Symbol::EndOfNonTerminalExtra);
             }
         }
 
         let non_terminal_sets_len = non_terminal_extra_item_sets_by_first_terminal.len();
         self.non_terminal_extra_states
             .reserve(non_terminal_sets_len);
-        self.parse_state_info_by_id.reserve(non_terminal_sets_len);
+        self.preceding_symbols_by_id.reserve(non_terminal_sets_len);
         self.parse_table.states.reserve(non_terminal_sets_len);
         self.parse_state_queue.reserve(non_terminal_sets_len);
         // Add a state for each starting terminal of a non-terminal extra rule.
-        for (terminal, item_set) in non_terminal_extra_item_sets_by_first_terminal {
-            if terminal.is_non_terminal() {
+        for (terminal_key, item_set) in non_terminal_extra_item_sets_by_first_terminal {
+            let terminal = terminal_key;
+            if terminal.non_terminal_index().is_some() {
                 Err(ParseTableBuilderError::ImproperNonTerminalExtra(
-                    self.symbol_name(&terminal),
+                    self.symbol_name(terminal),
                 ))?;
             }
 
             // Add the parse state, and *then* push the terminal and the state id into the
             // list of nonterminal extra states
-            let state_id = self.add_parse_state(&Vec::new(), &Vec::new(), item_set);
+            let state_id = self.add_parse_state(&Vec::new(), None, &item_set);
             self.non_terminal_extra_states.push((terminal, state_id));
         }
 
         while let Some(entry) = self.parse_state_queue.pop_front() {
-            let item_set = self
-                .item_set_builder
-                .transitive_closure(&self.parse_state_info_by_id[entry.state_id].1);
+            // The dedup-map key is each state's kernel (the GOTO result, pre closure).
+            // Two states are identical iff their kernels match.
+            let kernel = self
+                .state_ids_by_item_set
+                .get_index(entry.state_id as usize)
+                // Invariant: `state_id` is the map's insertion index
+                .unwrap()
+                .0;
+            let item_set = self.item_set_builder.transitive_closure(kernel);
 
             self.add_actions(
-                self.parse_state_info_by_id[entry.state_id].0.clone(),
-                entry.preceding_auxiliary_symbols,
+                self.preceding_symbols_by_id[entry.state_id as usize].clone(),
+                entry.preceding_auxiliary_context,
                 entry.state_id,
                 &item_set,
             )?;
         }
 
         if !self.actual_conflicts.is_empty() {
-            warn!(
-                "unnecessary conflicts:\n  {}",
-                &self
-                    .actual_conflicts
-                    .iter()
-                    .map(|conflict| {
-                        conflict
-                            .iter()
-                            .map(|symbol| format!("`{}`", self.symbol_name(symbol)))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n  ")
-            );
+            let mut conflicts = self
+                .actual_conflicts
+                .iter()
+                .map(|conf| conf.iter().map(|&s| self.symbol_name(s)).collect())
+                .collect::<Vec<_>>();
+            conflicts.sort_unstable();
+            diagnostics.push(Diagnostic::UnnecessaryConflicts(conflicts.into()));
         }
 
-        Ok((self.parse_table, self.parse_state_info_by_id))
+        Ok((
+            self.parse_table,
+            ParseStateInfo {
+                preceding_symbols_by_id: self.preceding_symbols_by_id,
+                item_sets_by_ids: self.state_ids_by_item_set,
+                lookaheads: self.item_set_builder.lookaheads,
+            },
+        ))
     }
 
     fn add_parse_state(
         &mut self,
         preceding_symbols: &SymbolSequence,
-        preceding_auxiliary_symbols: &AuxiliarySymbolSequence,
-        item_set: ParseItemSet<'a>,
+        preceding_auxiliary_context: Option<AuxiliaryContextId>,
+        item_set: &ParseItemSet<'a>,
     ) -> ParseStateId {
-        match self.state_ids_by_item_set.entry(item_set) {
+        // Hash the item set once, for both the lookup and a possible insert.
+        let hash = self.state_ids_by_item_set.hasher().hash_one(item_set);
+        match self
+            .state_ids_by_item_set
+            .raw_entry_mut_v1()
+            .from_key_hashed_nocheck(hash, item_set)
+        {
             // If an equivalent item set has already been processed, then return
             // the existing parse state index.
-            Entry::Occupied(o) => *o.get(),
+            RawEntryMut::Occupied(o) => *o.get(),
 
             // Otherwise, insert a new parse state and add it to the queue of
             // parse states to populate.
-            Entry::Vacant(v) => {
-                let core = v.key().core();
-                let core_count = self.core_ids_by_core.len();
+            RawEntryMut::Vacant(v) => {
+                let core = item_set.core();
+                let core_count = self.core_ids_by_core.len() as u32;
                 let core_id = *self.core_ids_by_core.entry(core).or_insert(core_count);
 
-                let state_id = self.parse_table.states.len();
-                self.parse_state_info_by_id
-                    .push((preceding_symbols.clone(), v.key().clone()));
+                let state_id = self.parse_table.states.len() as u32;
+                self.preceding_symbols_by_id.push(preceding_symbols.clone());
 
                 self.parse_table.states.push(ParseState {
                     id: state_id,
                     lex_state_id: 0,
                     external_lex_state_id: 0,
-                    terminal_entries: IndexMap::default(),
-                    nonterminal_entries: IndexMap::default(),
+                    terminal_entries: TerminalEntries::default(),
+                    nonterminal_entries: NonterminalEntries::default(),
                     reserved_words: TokenSet::default(),
                     core_id,
+                    has_eof_gated_reduce: false,
                 });
                 self.parse_state_queue.push_back(ParseStateQueueEntry {
                     state_id,
-                    preceding_auxiliary_symbols: preceding_auxiliary_symbols.clone(),
+                    preceding_auxiliary_context,
                 });
-                v.insert(state_id);
+                v.insert_hashed_nocheck(hash, item_set.clone(), state_id);
                 state_id
             }
         }
@@ -410,14 +740,12 @@ impl<'a> ParseTableBuilder<'a> {
     fn add_actions(
         &mut self,
         mut preceding_symbols: SymbolSequence,
-        mut preceding_auxiliary_symbols: AuxiliarySymbolSequence,
+        preceding_auxiliary_context: Option<AuxiliaryContextId>,
         state_id: ParseStateId,
         item_set: &ParseItemSet<'a>,
     ) -> BuildTableResult<()> {
-        let mut terminal_successors = BTreeMap::new();
-        let mut non_terminal_successors = BTreeMap::new();
         let mut lookaheads_with_conflicts = TokenSet::new();
-        let mut reduction_infos = FxHashMap::<Symbol, ReductionInfo>::default();
+        let mut auxiliary_uses = Vec::new();
 
         // Each item in the item set contributes to either or a Shift action or a Reduce
         // action in this state.
@@ -430,17 +758,18 @@ impl<'a> ParseTableBuilder<'a> {
             // If the item is unfinished, then this state has a transition for the item's
             // next symbol. Advance the item to its next step and insert the resulting
             // item into the successor item set.
-            if let Some(next_symbol) = item.symbol() {
+            if let Some(next_symbol) = item.symbol(self.syntax_grammar) {
                 let mut successor = item.successor();
-                let successor_set = if next_symbol.is_non_terminal() {
-                    let variable = &self.syntax_grammar.variables[next_symbol.index];
+                if let Some(non_terminal_index) = next_symbol.non_terminal_index() {
+                    let index = usize::from(non_terminal_index);
+                    let variable = &self.syntax_grammar.variables[index];
 
                     // Keep track of where auxiliary non-terminals (repeat symbols) are
                     // used within visible symbols. This information may be needed later
                     // for conflict resolution.
                     if variable.is_auxiliary() {
-                        preceding_auxiliary_symbols
-                            .push(self.get_auxiliary_node_info(item_set, next_symbol));
+                        let parent = NonTerminalIndex::new(item.variable_index);
+                        auxiliary_uses.push((non_terminal_index, parent));
                     }
 
                     // For most parse items, the symbols associated with the preceding children
@@ -452,22 +781,16 @@ impl<'a> ParseTableBuilder<'a> {
                     // If this item has consumed a hidden child with fields, then the symbols
                     // of its preceding children need to be taken into account when comparing
                     // it with other items.
-                    if variable.is_hidden()
-                        && !self.variable_info[next_symbol.index].fields.is_empty()
-                    {
+                    if variable.is_hidden() && !self.variable_info[index].fields.is_empty() {
                         successor.has_preceding_inherited_fields = true;
                     }
-
-                    non_terminal_successors
-                        .entry(next_symbol)
-                        .or_insert_with(ParseItemSet::default)
-                } else {
-                    terminal_successors
-                        .entry(next_symbol)
-                        .or_insert_with(ParseItemSet::default)
-                };
+                }
+                let successor_set = self.successor_sets.item_set(next_symbol);
                 let successor_entry = successor_set.insert(successor);
-                successor_entry.lookaheads.insert_all(lookaheads);
+                successor_entry.lookaheads = self
+                    .item_set_builder
+                    .lookaheads
+                    .union(successor_entry.lookaheads, *lookaheads);
                 successor_entry.following_reserved_word_set = successor_entry
                     .following_reserved_word_set
                     .max(*reserved_lookaheads);
@@ -475,10 +798,10 @@ impl<'a> ParseTableBuilder<'a> {
             // If the item is finished, then add a Reduce action to this state based
             // on this item.
             else {
-                let symbol = Symbol::non_terminal(item.variable_index as usize);
-                let action = if item.is_augmented() {
-                    ParseAction::Accept
-                } else {
+                // The augmented start item has no symbol of its own, it only accepts
+                let symbol = (!item.is_augmented())
+                    .then(|| Symbol::non_terminal(item.variable_index as usize));
+                let action = if let Some(symbol) = symbol {
                     // These values are narrowed to u16 to reduce the size of
                     // ParseAction. No real-world grammar approaches these limits.
                     debug_assert!(
@@ -493,49 +816,70 @@ impl<'a> ParseTableBuilder<'a> {
                     ParseAction::Reduce {
                         symbol,
                         child_count: item.step_index as u16,
-                        dynamic_precedence: item.production.dynamic_precedence,
+                        dynamic_precedence: item.production(self.syntax_grammar).dynamic_precedence,
                         production_id: production_id as u16,
                     }
+                } else {
+                    ParseAction::Accept
                 };
 
-                let precedence = item.precedence();
-                let associativity = item.associativity();
-                for lookahead in lookaheads.iter() {
-                    let table_entry = self.parse_table.states[state_id]
+                let precedence = item.precedence(self.syntax_grammar);
+                let associativity = item.associativity(self.syntax_grammar);
+                if item.production(self.syntax_grammar).requires_eof_lookahead {
+                    self.parse_table.states[state_id as usize].has_eof_gated_reduce = true;
+                }
+                for lookahead in self.item_set_builder.lookaheads.get(*lookaheads).iter() {
+                    if item.production(self.syntax_grammar).requires_eof_lookahead
+                        && lookahead != Symbol::End
+                    {
+                        continue;
+                    }
+                    let table_entry = self
                         .terminal_entries
                         .entry(lookahead)
                         .or_insert_with(ParseTableEntry::new);
-                    let reduction_info = reduction_infos.entry(lookahead).or_default();
+                    let reduction_info = self.reduction_infos.get_mut(lookahead);
 
                     // While inserting Reduce actions, eagerly resolve conflicts related
                     // to precedence: avoid inserting lower-precedence reductions, and
                     // clear the action list when inserting higher-precedence reductions.
                     if table_entry.actions.is_empty() {
+                        // This is the lookahead's first reduction in this state, so its info is
+                        // still from an earlier state.
+                        reduction_info.clear();
                         table_entry.actions.push(action);
                     } else {
                         match Self::compare_precedence(
                             self.syntax_grammar,
                             precedence,
-                            &[symbol],
-                            &reduction_info.precedence,
+                            symbol,
+                            reduction_info.precedence,
                             &reduction_info.symbols,
                         ) {
                             Ordering::Greater => {
                                 table_entry.actions.clear();
                                 table_entry.actions.push(action);
-                                lookaheads_with_conflicts.remove(&lookahead);
-                                *reduction_info = ReductionInfo::default();
+                                lookaheads_with_conflicts.remove(lookahead);
+                                reduction_info.clear();
                             }
+                            // Two items that reduce identically build the same tree, so
+                            // there is nothing for the user to resolve. Precedence is
+                            // still compared first, because an item that only repeats an
+                            // existing action can still outrank it and clear the entry.
                             Ordering::Equal => {
-                                table_entry.actions.push(action);
-                                lookaheads_with_conflicts.insert(lookahead);
+                                if !table_entry.actions.contains(&action) {
+                                    table_entry.actions.push(action);
+                                    lookaheads_with_conflicts.insert(lookahead);
+                                }
                             }
                             Ordering::Less => continue,
                         }
                     }
 
-                    reduction_info.precedence.clone_from(precedence);
-                    if let Err(i) = reduction_info.symbols.binary_search(&symbol) {
+                    reduction_info.precedence = precedence;
+                    if let Some(symbol) = symbol
+                        && let Err(i) = reduction_info.symbols.binary_search(&symbol)
+                    {
                         reduction_info.symbols.insert(i, symbol);
                     }
                     match associativity {
@@ -547,23 +891,27 @@ impl<'a> ParseTableBuilder<'a> {
             }
         }
 
-        preceding_auxiliary_symbols.dedup();
+        let auxiliary_context = self.auxiliary_contexts.push(
+            self.syntax_grammar,
+            preceding_auxiliary_context,
+            auxiliary_uses,
+        );
 
         // Having computed the successor item sets for each symbol, add a new
         // parse state for each of these item sets, and add a corresponding Shift
         // action to this state.
-        for (symbol, next_item_set) in terminal_successors {
+        let successors = self.successor_sets.take_all();
+        // Non-terminals come last in symbol order.
+        let (terminal_successors, non_terminal_successors) = successors.split_at(
+            successors.partition_point(|(symbol, _)| symbol.non_terminal_index().is_none()),
+        );
+        for &(symbol, ref next_item_set) in terminal_successors {
             preceding_symbols.push(symbol);
-            let next_state_id = self.add_parse_state(
-                &preceding_symbols,
-                &preceding_auxiliary_symbols,
-                next_item_set,
-            );
+            let next_state_id =
+                self.add_parse_state(&preceding_symbols, auxiliary_context, next_item_set);
             preceding_symbols.pop();
 
-            let entry = self.parse_table.states[state_id]
-                .terminal_entries
-                .entry(symbol);
+            let entry = self.terminal_entries.entry(symbol);
             if let Entry::Occupied(e) = &entry
                 && !e.get().actions.is_empty()
             {
@@ -579,44 +927,47 @@ impl<'a> ParseTableBuilder<'a> {
                 });
         }
 
-        for (symbol, next_item_set) in non_terminal_successors {
+        for &(symbol, ref next_item_set) in non_terminal_successors {
             preceding_symbols.push(symbol);
-            let next_state_id = self.add_parse_state(
-                &preceding_symbols,
-                &preceding_auxiliary_symbols,
-                next_item_set,
-            );
+            let next_state_id =
+                self.add_parse_state(&preceding_symbols, auxiliary_context, next_item_set);
             preceding_symbols.pop();
-            self.parse_table.states[state_id]
+            self.parse_table.states[state_id as usize]
                 .nonterminal_entries
-                .insert(symbol, GotoAction::Goto(next_state_id));
+                .push(symbol, GotoAction::Goto(next_state_id));
         }
+        self.successor_sets.recycle(successors);
 
         // For any symbol with multiple actions, perform conflict resolution.
         // This will either
         // * choose one action over the others using precedence or associativity
         // * keep multiple actions if this conflict has been whitelisted in the grammar
         // * fail, terminating the parser generation process
-        for symbol in lookaheads_with_conflicts.iter() {
-            self.handle_conflict(
-                item_set,
-                state_id,
-                &preceding_symbols,
-                &preceding_auxiliary_symbols,
-                symbol,
-                reduction_infos.get(&symbol).unwrap(),
-            )?;
+        if !lookaheads_with_conflicts.is_empty() {
+            // Only fnished items and items past their first step can take part in a
+            // conflict. Most of a closure is neither, so find those items once per state.
+            let candidates = item_set
+                .entries
+                .iter()
+                .filter(|entry| entry.item.step_index > 0 || entry.item.is_done())
+                .collect::<Vec<_>>();
+            for symbol in lookaheads_with_conflicts.iter() {
+                self.handle_conflict(&candidates, &preceding_symbols, auxiliary_context, symbol)?;
+            }
         }
 
         // Add actions for the grammar's `extra` symbols.
-        let state = &mut self.parse_table.states[state_id];
-        let is_end_of_non_terminal_extra = state.is_end_of_non_terminal_extra();
+        let state = &mut self.parse_table.states[state_id as usize];
+        // Same check as `ParseState::is_end_of_non_terminal_extra` for entries not in the table yet
+        let is_end_of_non_terminal_extra = self
+            .terminal_entries
+            .contains_key(&Symbol::EndOfNonTerminalExtra);
 
         // If this state represents the end of a non-terminal extra rule, then make sure that
         // it doesn't have other successor states. Non-terminal extra rules must have
         // unambiguous endings.
         if is_end_of_non_terminal_extra {
-            if state.terminal_entries.len() > 1 {
+            if self.terminal_entries.len() > 1 {
                 let parent_symbols = item_set
                     .entries
                     .iter()
@@ -631,11 +982,11 @@ impl<'a> ParseTableBuilder<'a> {
                 let parent_symbol_names = parent_symbols
                     .iter()
                     .map(|&variable_index| {
-                        self.syntax_grammar.variables[variable_index as usize]
-                            .name
-                            .clone()
+                        self.str_pool
+                            .resolve(self.syntax_grammar.variables[variable_index as usize].name)
+                            .into()
                     })
-                    .collect::<Vec<_>>();
+                    .collect();
 
                 Err(AmbiguousExtraError {
                     parent_symbols: parent_symbol_names,
@@ -645,15 +996,14 @@ impl<'a> ParseTableBuilder<'a> {
         // Add actions for the start tokens of each non-terminal extra rule.
         else {
             for (terminal, state_id) in &self.non_terminal_extra_states {
-                state
-                    .terminal_entries
+                self.terminal_entries
                     .entry(*terminal)
                     .or_insert(ParseTableEntry {
                         reusable: true,
-                        actions: vec![ParseAction::Shift {
+                        actions: ActionList::One(ParseAction::Shift {
                             state: *state_id,
                             is_repetition: false,
-                        }],
+                        }),
                     });
             }
 
@@ -661,18 +1011,21 @@ impl<'a> ParseTableBuilder<'a> {
             // are added to every state except for those at the ends of non-terminal
             // extras.
             for extra_token in &self.syntax_grammar.extra_symbols {
-                if extra_token.is_non_terminal() {
-                    state
-                        .nonterminal_entries
-                        .insert(*extra_token, GotoAction::ShiftExtra);
-                } else {
-                    state
-                        .terminal_entries
-                        .entry(*extra_token)
-                        .or_insert(ParseTableEntry {
-                            reusable: true,
-                            actions: vec![ParseAction::ShiftExtra],
-                        });
+                match extra_token.view() {
+                    SymbolView::NonTerminal(_) => {
+                        state
+                            .nonterminal_entries
+                            .insert(*extra_token, GotoAction::ShiftExtra);
+                    }
+                    SymbolView::Terminal(_) | SymbolView::External(_) => {
+                        self.terminal_entries
+                            .entry(*extra_token)
+                            .or_insert(ParseTableEntry {
+                                reusable: true,
+                                actions: ActionList::One(ParseAction::ShiftExtra),
+                            });
+                    }
+                    SymbolView::End | SymbolView::EndOfNonTerminalExtra => unreachable!(),
                 }
             }
         }
@@ -682,13 +1035,18 @@ impl<'a> ParseTableBuilder<'a> {
                 .entries
                 .iter()
                 .filter_map(|entry| {
-                    if let Some(next_step) = entry.item.step() {
-                        if next_step.symbol == keyword_capture_token {
-                            Some(next_step.reserved_word_set_id)
+                    if let Some(next_step) = entry.item.step(self.syntax_grammar) {
+                        if next_step.symbol() == keyword_capture_token {
+                            Some(ReservedWordSetId(u32::from(next_step.reserved)))
                         } else {
                             None
                         }
-                    } else if entry.lookaheads.contains(&keyword_capture_token) {
+                    } else if self
+                        .item_set_builder
+                        .lookaheads
+                        .get(entry.lookaheads)
+                        .contains(keyword_capture_token)
+                    {
                         Some(entry.following_reserved_word_set)
                     } else {
                         None
@@ -697,26 +1055,42 @@ impl<'a> ParseTableBuilder<'a> {
                 .max();
             if let Some(reserved_word_set_id) = reserved_word_set_id {
                 state.reserved_words =
-                    self.syntax_grammar.reserved_word_sets[reserved_word_set_id.0].clone();
+                    self.syntax_grammar.reserved_word_sets[reserved_word_set_id.0 as usize].clone();
             }
         }
+
+        // Every state stays in the table until minimization, so store its terminal entries as
+        // interned action lists, with no spare capacity, and give back the capacity its
+        // non-terminal map grew into.
+        state
+            .terminal_entries
+            .reserve_exact(self.terminal_entries.len());
+        for (symbol, entry) in self.terminal_entries.drain(..) {
+            let index = self
+                .parse_table
+                .action_lists
+                .intern(&mut self.action_list_ids, entry.actions);
+            state
+                .terminal_entries
+                .push(symbol, ActionListId::new(index, entry.reusable));
+        }
+        state.nonterminal_entries.shrink_to_fit();
 
         Ok(())
     }
 
     fn handle_conflict(
         &mut self,
-        item_set: &ParseItemSet,
-        state_id: ParseStateId,
+        candidates: &[&ParseItemSetEntry],
         preceding_symbols: &SymbolSequence,
-        preceding_auxiliary_symbols: &[AuxiliarySymbolInfo],
+        auxiliary_context: Option<AuxiliaryContextId>,
         conflicting_lookahead: Symbol,
-        reduction_info: &ReductionInfo,
     ) -> BuildTableResult<()> {
-        let entry = self.parse_table.states[state_id]
+        let entry = self
             .terminal_entries
             .get_mut(&conflicting_lookahead)
             .unwrap();
+        let reduction_info = self.reduction_infos.get(conflicting_lookahead);
 
         // Determine which items in the set conflict with each other, and the
         // precedences associated with SHIFT vs REDUCE actions. There won't
@@ -725,32 +1099,34 @@ impl<'a> ParseTableBuilder<'a> {
         // REDUCE-REDUCE conflicts where all actions have the *same*
         // precedence, and there can still be SHIFT/REDUCE conflicts.
         let mut considered_associativity = false;
-        let mut shift_precedence = Vec::<(&Precedence, Symbol)>::new();
+        let mut shift_precedence = Vec::<(Precedence, Symbol)>::new();
         let mut conflicting_items = BTreeSet::new();
         for ParseItemSetEntry {
             item, lookaheads, ..
-        } in &item_set.entries
+        } in candidates
         {
-            if let Some(step) = item.step() {
+            if let Some(step) = item.step(self.syntax_grammar) {
                 if item.step_index > 0
                     && self
                         .item_set_builder
-                        .first_set(&step.symbol)
-                        .contains(&conflicting_lookahead)
+                        .first_set(step.symbol())
+                        .contains(conflicting_lookahead)
                 {
-                    if item.variable_index != u32::MAX {
-                        conflicting_items.insert(item);
-                    }
+                    conflicting_items.insert(item);
 
                     let p = (
-                        item.precedence(),
+                        item.precedence(self.syntax_grammar),
                         Symbol::non_terminal(item.variable_index as usize),
                     );
                     if let Err(i) = shift_precedence.binary_search(&p) {
                         shift_precedence.insert(i, p);
                     }
                 }
-            } else if lookaheads.contains(&conflicting_lookahead) && item.variable_index != u32::MAX
+            } else if self
+                .item_set_builder
+                .lookaheads
+                .get(*lookaheads)
+                .contains(conflicting_lookahead)
             {
                 conflicting_items.insert(item);
             }
@@ -775,28 +1151,49 @@ impl<'a> ParseTableBuilder<'a> {
 
             // If the SHIFT action has higher precedence, remove all the REDUCE actions.
             let mut shift_is_less = false;
+            let mut shift_is_equal = false;
             let mut shift_is_more = false;
             for p in shift_precedence {
                 match Self::compare_precedence(
                     self.syntax_grammar,
                     p.0,
-                    &[p.1],
-                    &reduction_info.precedence,
+                    Some(p.1),
+                    reduction_info.precedence,
                     &reduction_info.symbols,
                 ) {
                     Ordering::Greater => shift_is_more = true,
                     Ordering::Less => shift_is_less = true,
-                    Ordering::Equal => {}
+                    Ordering::Equal => shift_is_equal = true,
                 }
             }
 
             if shift_is_more && !shift_is_less {
-                entry.actions.drain(0..entry.actions.len() - 1);
+                entry.actions.keep_last();
             }
             // If the REDUCE actions have higher precedence, remove the SHIFT action.
             else if shift_is_less && !shift_is_more {
-                entry.actions.pop();
-                conflicting_items.retain(|item| item.is_done());
+                // Exception: if one SHIFT interpretation ties the REDUCE actions in
+                // precedence while another has lower precedence, and the REDUCE
+                // actions are purely right associative, honor that right
+                // associativity by shifting rather than reducing. The
+                // lower-precedence interpretation coexists with the tying one, so on
+                // its own it must not force a REDUCE that would flip the tie to left
+                // associative.
+                if shift_is_equal
+                    && matches!(
+                        (
+                            reduction_info.has_left_assoc,
+                            reduction_info.has_non_assoc,
+                            reduction_info.has_right_assoc,
+                        ),
+                        (false, false, true)
+                    )
+                {
+                    entry.actions.keep_last();
+                } else {
+                    entry.actions.pop();
+                    conflicting_items.retain(|item| item.is_done());
+                }
             }
             // If the SHIFT and REDUCE actions have the same precedence, consider
             // the REDUCE actions' associativity.
@@ -815,7 +1212,7 @@ impl<'a> ParseTableBuilder<'a> {
                         conflicting_items.retain(|item| item.is_done());
                     }
                     (false, false, true) => {
-                        entry.actions.drain(0..entry.actions.len() - 1);
+                        entry.actions.keep_last();
                     }
                     _ => {}
                 }
@@ -823,7 +1220,7 @@ impl<'a> ParseTableBuilder<'a> {
         }
 
         // If all of the actions but one have been eliminated, then there's no problem.
-        let entry = self.parse_table.states[state_id]
+        let entry = self
             .terminal_entries
             .get_mut(&conflicting_lookahead)
             .unwrap();
@@ -835,20 +1232,14 @@ impl<'a> ParseTableBuilder<'a> {
         let mut actual_conflict = Vec::new();
         for item in &conflicting_items {
             let symbol = Symbol::non_terminal(item.variable_index as usize);
-            if self.syntax_grammar.variables[symbol.index].is_auxiliary() {
+            if self.syntax_grammar.variables[item.variable_index as usize].is_auxiliary() {
                 actual_conflict.extend(
-                    preceding_auxiliary_symbols
-                        .iter()
-                        .rev()
-                        .find_map(|info| {
-                            if info.auxiliary_symbol == symbol {
-                                Some(&info.parent_symbols)
-                            } else {
-                                None
-                            }
-                        })
-                        .unwrap()
-                        .iter(),
+                    self.auxiliary_contexts
+                        .parents(
+                            auxiliary_context,
+                            NonTerminalIndex::new(item.variable_index),
+                        )
+                        .unwrap(),
                 );
             } else {
                 actual_conflict.push(symbol);
@@ -867,13 +1258,14 @@ impl<'a> ParseTableBuilder<'a> {
             return Ok(());
         }
 
-        let mut conflict_error = ConflictError::default();
-        for symbol in preceding_symbols {
-            conflict_error
-                .symbol_sequence
-                .push(self.symbol_name(symbol));
-        }
-        conflict_error.conflicting_lookahead = self.symbol_name(&conflicting_lookahead);
+        let mut conflict_error = ConflictError {
+            symbol_sequence: preceding_symbols
+                .iter()
+                .map(|&symbol| self.symbol_name(symbol))
+                .collect(),
+            conflicting_lookahead: self.symbol_name(conflicting_lookahead),
+            ..Default::default()
+        };
 
         let interpretations = conflicting_items
             .iter()
@@ -881,26 +1273,31 @@ impl<'a> ParseTableBuilder<'a> {
                 let preceding_symbols = preceding_symbols
                     .iter()
                     .take(preceding_symbols.len() - item.step_index as usize)
-                    .map(|symbol| self.symbol_name(symbol))
-                    .collect::<Vec<_>>();
+                    .map(|&symbol| self.symbol_name(symbol))
+                    .collect();
 
-                let variable_name = self.syntax_grammar.variables[item.variable_index as usize]
-                    .name
-                    .clone();
+                let variable_name = self
+                    .str_pool
+                    .resolve(self.syntax_grammar.variables[item.variable_index as usize].name)
+                    .into();
 
                 let production_step_symbols = item
-                    .production
+                    .production(self.syntax_grammar)
                     .steps
                     .iter()
-                    .map(|step| self.symbol_name(&step.symbol))
-                    .collect::<Vec<_>>();
+                    .map(|step| self.symbol_name(step.symbol()))
+                    .collect();
 
-                let precedence = match item.precedence() {
+                let precedence = match item.precedence(self.syntax_grammar) {
                     Precedence::None => None,
-                    _ => Some(item.precedence().to_string()),
+                    _ => Some(
+                        prec_display(item.precedence(self.syntax_grammar), self.str_pool).into(),
+                    ),
                 };
 
-                let associativity = item.associativity().map(|assoc| format!("{assoc:?}"));
+                let associativity = item
+                    .associativity(self.syntax_grammar)
+                    .map(|assoc| format!("{assoc:?}").into());
 
                 Interpretation {
                     preceding_symbols,
@@ -908,9 +1305,12 @@ impl<'a> ParseTableBuilder<'a> {
                     production_step_symbols,
                     step_index: item.step_index,
                     done: item.is_done(),
-                    conflicting_lookahead: self.symbol_name(&conflicting_lookahead),
+                    conflicting_lookahead: self.symbol_name(conflicting_lookahead),
                     precedence,
                     associativity,
+                    requires_eof_lookahead: item
+                        .production(self.syntax_grammar)
+                        .requires_eof_lookahead,
                 }
             })
             .collect::<Vec<_>>();
@@ -928,7 +1328,7 @@ impl<'a> ParseTableBuilder<'a> {
         shift_items.sort_unstable();
         reduce_items.sort_unstable();
 
-        let get_rule_names = |items: &[&ParseItem]| -> Vec<String> {
+        let get_rule_names = |items: &[&ParseItem]| -> Box<[Box<str>]> {
             let mut last_rule_id = None;
             let mut result = Vec::with_capacity(items.len());
             for item in items {
@@ -936,10 +1336,10 @@ impl<'a> ParseTableBuilder<'a> {
                     continue;
                 }
                 last_rule_id = Some(item.variable_index);
-                result.push(self.symbol_name(&Symbol::non_terminal(item.variable_index as usize)));
+                result.push(self.symbol_name(Symbol::non_terminal(item.variable_index as usize)));
             }
 
-            result
+            result.into()
         };
 
         if actual_conflict.len() > 1 {
@@ -951,11 +1351,11 @@ impl<'a> ParseTableBuilder<'a> {
             }
 
             for item in &reduce_items {
-                let name = self.symbol_name(&Symbol::non_terminal(item.variable_index as usize));
+                let name = self.symbol_name(Symbol::non_terminal(item.variable_index as usize));
                 conflict_error
                     .possible_resolutions
                     .push(Resolution::Precedence {
-                        symbols: vec![name],
+                        symbols: [name].into(),
                     });
             }
         }
@@ -972,7 +1372,7 @@ impl<'a> ParseTableBuilder<'a> {
             .push(Resolution::AddConflict {
                 symbols: actual_conflict
                     .iter()
-                    .map(|s| self.symbol_name(s))
+                    .map(|&s| self.symbol_name(s))
                     .collect(),
             });
 
@@ -983,33 +1383,36 @@ impl<'a> ParseTableBuilder<'a> {
 
     fn compare_precedence(
         grammar: &SyntaxGrammar,
-        left: &Precedence,
-        left_symbols: &[Symbol],
-        right: &Precedence,
+        left: Precedence,
+        left_symbol: Option<Symbol>,
+        right: Precedence,
         right_symbols: &[Symbol],
     ) -> Ordering {
         let precedence_entry_matches =
-            |entry: &PrecedenceEntry, precedence: &Precedence, symbols: &[Symbol]| -> bool {
+            |entry: &PrecedenceEntry, precedence: Precedence, symbols: &[Symbol]| -> bool {
                 match entry {
                     PrecedenceEntry::Name(n) => {
                         if let Precedence::Name(p) = precedence {
-                            n == p
+                            *n == p
                         } else {
                             false
                         }
                     }
-                    PrecedenceEntry::Symbol(n) => symbols
-                        .iter()
-                        .any(|s| &grammar.variables[s.index].name == n),
+                    PrecedenceEntry::Symbol(n) => symbols.iter().any(|s| match s.view() {
+                        SymbolView::NonTerminal(index) => {
+                            &grammar.variables[usize::from(index)].name == n
+                        }
+                        _ => false,
+                    }),
                 }
             };
 
         match (left, right) {
             // Integer precedences can be compared to other integer precedences,
             // and to the default precedence, which is zero.
-            (Precedence::Integer(l), Precedence::Integer(r)) if *l != 0 || *r != 0 => l.cmp(r),
-            (Precedence::Integer(l), Precedence::None) if *l != 0 => l.cmp(&0),
-            (Precedence::None, Precedence::Integer(r)) if *r != 0 => 0.cmp(r),
+            (Precedence::Integer(l), Precedence::Integer(r)) if l != 0 || r != 0 => l.cmp(&r),
+            (Precedence::Integer(l), Precedence::None) if l != 0 => l.cmp(&0),
+            (Precedence::None, Precedence::Integer(r)) if r != 0 => 0.cmp(&r),
 
             // Named precedences can be compared to other named precedences.
             _ => grammar
@@ -1019,7 +1422,8 @@ impl<'a> ParseTableBuilder<'a> {
                     let mut saw_left = false;
                     let mut saw_right = false;
                     for entry in list {
-                        let matches_left = precedence_entry_matches(entry, left, left_symbols);
+                        let matches_left =
+                            precedence_entry_matches(entry, left, left_symbol.as_slice());
                         let matches_right = precedence_entry_matches(entry, right, right_symbols);
                         if matches_left {
                             saw_left = true;
@@ -1039,63 +1443,47 @@ impl<'a> ParseTableBuilder<'a> {
         }
     }
 
-    fn get_auxiliary_node_info(
-        &self,
-        item_set: &ParseItemSet,
-        symbol: Symbol,
-    ) -> AuxiliarySymbolInfo {
-        let parent_symbols = item_set
-            .entries
-            .iter()
-            .filter_map(|ParseItemSetEntry { item, .. }| {
-                let variable_index = item.variable_index as usize;
-                if item.symbol() == Some(symbol)
-                    && !self.syntax_grammar.variables[variable_index].is_auxiliary()
-                {
-                    Some(Symbol::non_terminal(variable_index))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        AuxiliarySymbolInfo {
-            auxiliary_symbol: symbol,
-            parent_symbols,
-        }
-    }
-
     fn get_production_id(&mut self, item: &ParseItem) -> ProductionInfoId {
+        debug_assert_ne!(item.prod_id, START_PRODUCTION_ID);
+        if let Some(id) = self.production_info_ids_by_prod_id[item.prod_id as usize] {
+            return id;
+        }
         let mut production_info = ProductionInfo {
             alias_sequence: Vec::new(),
             field_map: BTreeMap::new(),
         };
 
-        for (i, step) in item.production.steps.iter().enumerate() {
-            production_info.alias_sequence.push(step.alias.clone());
-            if let Some(field_name) = &step.field_name {
+        for (i, step) in item
+            .production(self.syntax_grammar)
+            .steps
+            .iter()
+            .enumerate()
+        {
+            production_info.alias_sequence.push(step.alias());
+            if let Some(field_name) = step.field() {
                 production_info
                     .field_map
-                    .entry(field_name.clone())
+                    .entry(field_name)
                     .or_default()
                     .push(FieldLocation {
-                        index: i,
+                        index: i as u32,
                         inherited: false,
                     });
             }
 
-            if step.symbol.kind == SymbolType::NonTerminal
-                && !self.syntax_grammar.variables[step.symbol.index]
+            if let Some(index) = step.non_terminal_index()
+                && !self.syntax_grammar.variables[usize::from(index)]
                     .kind
                     .is_visible()
             {
-                let info = &self.variable_info[step.symbol.index];
-                for field_name in info.fields.keys() {
+                let info = &self.variable_info[usize::from(index)];
+                for &field_name in info.fields.keys() {
                     production_info
                         .field_map
-                        .entry(field_name.clone())
+                        .entry(field_name)
                         .or_default()
                         .push(FieldLocation {
-                            index: i,
+                            index: i as u32,
                             inherited: true,
                         });
                 }
@@ -1106,11 +1494,14 @@ impl<'a> ParseTableBuilder<'a> {
             production_info.alias_sequence.pop();
         }
 
-        if item.production.steps.len() > self.parse_table.max_aliased_production_length {
-            self.parse_table.max_aliased_production_length = item.production.steps.len();
+        if item.production(self.syntax_grammar).steps.len()
+            > self.parse_table.max_aliased_production_length
+        {
+            self.parse_table.max_aliased_production_length =
+                item.production(self.syntax_grammar).steps.len();
         }
 
-        if let Some(index) = self
+        let id = if let Some(index) = self
             .parse_table
             .production_infos
             .iter()
@@ -1120,25 +1511,32 @@ impl<'a> ParseTableBuilder<'a> {
         } else {
             self.parse_table.production_infos.push(production_info);
             self.parse_table.production_infos.len() - 1
-        }
+        } as ProductionInfoId;
+        self.production_info_ids_by_prod_id[item.prod_id as usize] = Some(id);
+        id
     }
 
-    fn symbol_name(&self, symbol: &Symbol) -> String {
-        match symbol.kind {
-            SymbolType::End | SymbolType::EndOfNonTerminalExtra => "EOF".to_string(),
-            SymbolType::External => self.syntax_grammar.external_tokens[symbol.index]
-                .name
-                .clone(),
-            SymbolType::NonTerminal => self.syntax_grammar.variables[symbol.index].name.clone(),
-            SymbolType::Terminal => {
-                let variable = &self.lexical_grammar.variables[symbol.index];
+    fn symbol_name(&self, symbol: Symbol) -> Box<str> {
+        match symbol.view() {
+            SymbolView::End | SymbolView::EndOfNonTerminalExtra => "EOF".to_string(),
+            SymbolView::External(index) => self
+                .str_pool
+                .resolve(self.syntax_grammar.external_tokens[usize::from(index)].name)
+                .to_string(),
+            SymbolView::NonTerminal(index) => self
+                .str_pool
+                .resolve(self.syntax_grammar.variables[usize::from(index)].name)
+                .to_string(),
+            SymbolView::Terminal(index) => {
+                let variable = &self.lexical_grammar.variables[usize::from(index)];
                 if variable.kind == VariableType::Named {
-                    variable.name.clone()
+                    self.str_pool.resolve(variable.name).to_string()
                 } else {
-                    format!("'{}'", variable.name)
+                    format!("'{}'", self.str_pool.resolve(variable.name))
                 }
             }
         }
+        .into()
     }
 }
 
@@ -1147,12 +1545,66 @@ pub fn build_parse_table<'a>(
     lexical_grammar: &'a LexicalGrammar,
     item_set_builder: ParseItemSetBuilder<'a>,
     variable_info: &'a [VariableInfo],
-) -> BuildTableResult<(ParseTable, Vec<ParseStateInfo<'a>>)> {
+    str_pool: &'a StrPool,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> BuildTableResult<(ParseTable, ParseStateInfo<'a>)> {
     ParseTableBuilder::new(
         syntax_grammar,
         lexical_grammar,
         item_set_builder,
         variable_info,
+        str_pool,
     )
-    .build()
+    .build(diagnostics)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{grammars::SyntaxVariable, strpool::StrPool};
+
+    #[test]
+    fn test_auxiliary_context_lookup() {
+        //   source_file: $ => seq(repeat('x'), $.block),
+        //   block: $ => seq('{', repeat('y'), '}', repeat('x')),
+        let variable = |kind| SyntaxVariable {
+            name: StrPool::EMPTY_STR_ID,
+            kind,
+        };
+        let grammar = SyntaxGrammar {
+            variables: vec![
+                variable(VariableType::Named),
+                variable(VariableType::Named),
+                variable(VariableType::Auxiliary),
+                variable(VariableType::Auxiliary),
+            ],
+            ..SyntaxGrammar::default()
+        };
+        let [source_file, block, x_repeat, y_repeat] = [0, 1, 2, 3].map(NonTerminalIndex::new);
+
+        // The contexts of three states along one path through the grammar:
+        //
+        //   source_file: • repeat('x') block
+        //   block: '{' • repeat('y') '}' repeat('x')
+        //   block: '{' repeat('y') '}' • repeat('x')
+        let mut contexts = AuxiliarySymbolContexts::default();
+        let first = contexts.push(&grammar, None, vec![(x_repeat, source_file)]);
+        let second = contexts.push(&grammar, first, vec![(y_repeat, block)]);
+        let third = contexts.push(&grammar, second, vec![(x_repeat, block)]);
+
+        // The nearest context has the symbol.
+        assert_eq!(
+            contexts.parents(second, y_repeat),
+            Some(&[block.into()][..])
+        );
+        // Only a predecessor has it.
+        assert_eq!(
+            contexts.parents(second, x_repeat),
+            Some(&[source_file.into()][..])
+        );
+        // A more recent entry hides an earlier one.
+        assert_eq!(contexts.parents(third, x_repeat), Some(&[block.into()][..]));
+        // Nothing along the path recorded it.
+        assert_eq!(contexts.parents(first, y_repeat), None);
+    }
 }

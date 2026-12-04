@@ -6,34 +6,38 @@ use std::{
 };
 
 use rustc_hash::{FxHashMap, FxHashSet};
-
-use crate::LANGUAGE_VERSION;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::{
+    LANGUAGE_VERSION,
     build_tables::Tables,
-    grammars::{ExternalToken, LexicalGrammar, SyntaxGrammar, VariableType},
+    grammars::{LexicalGrammar, SyntaxGrammar, VariableType},
     nfa::CharacterSet,
     node_types::ChildType,
-    rules::{Alias, AliasMap, Symbol, SymbolType, TokenSet},
+    rules::{Alias, AliasMap, Symbol, SymbolType, SymbolView, TokenSet},
+    strpool::{StrId, StrPool},
     tables::{
         AdvanceAction, FieldLocation, GotoAction, LexState, LexTable, ParseAction, ParseTable,
-        ParseTableEntry,
     },
 };
+use crate::tables::{ActionListId, ActionListPool};
 
 const SMALL_STATE_THRESHOLD: usize = 64;
+/// The two highest symbol IDs are reserved for `ERROR` and `_ERROR`.
+const MAX_SYMBOL_COUNT: usize = u16::MAX as usize - 1;
 pub const ABI_VERSION_MIN: usize = 14;
 pub const ABI_VERSION_MAX: usize = LANGUAGE_VERSION;
 const ABI_VERSION_WITH_RESERVED_WORDS: usize = 15;
 
 pub type RenderResult<T> = Result<T, RenderError>;
 
-#[derive(Debug, Error, Serialize, Deserialize)]
+#[derive(Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
 pub enum RenderError {
     #[error("Parse table action count {0} exceeds maximum value of {max}", max=u16::MAX)]
     ParseTable(usize),
+    #[error("Symbol count {0} exceeds maximum value of {MAX_SYMBOL_COUNT}")]
+    SymbolCount(usize),
     #[error(
         "This version of Tree-sitter can only generate parsers with ABI version {ABI_VERSION_MIN} - {ABI_VERSION_MAX}, not {0}"
     )]
@@ -98,11 +102,12 @@ struct Generator {
     symbol_map: FxHashMap<Symbol, Symbol>,
     reserved_word_sets: Vec<TokenSet>,
     reserved_word_set_ids_by_parse_state: Vec<usize>,
-    field_names: Vec<String>,
+    field_names: Vec<StrId>,
     supertype_symbol_map: BTreeMap<Symbol, Vec<ChildType>>,
     supertype_map: BTreeMap<String, Vec<ChildType>>,
     abi_version: usize,
     metadata: Option<Metadata>,
+    str_pool: StrPool,
 }
 
 struct LargeCharacterSetInfo {
@@ -119,7 +124,7 @@ struct Metadata {
 
 impl Generator {
     fn generate(mut self) -> RenderResult<String> {
-        self.init();
+        self.init()?;
         self.add_header();
         self.add_includes();
         self.add_pragmas();
@@ -188,14 +193,14 @@ impl Generator {
         Ok(self.buffer)
     }
 
-    fn init(&mut self) {
+    fn init(&mut self) -> RenderResult<()> {
         let mut symbol_identifiers = FxHashSet::default();
         for i in 0..self.parse_table.symbols.len() {
             self.assign_symbol_id(self.parse_table.symbols[i], &mut symbol_identifiers);
         }
         self.symbol_ids.insert(
-            Symbol::end_of_nonterminal_extra(),
-            self.symbol_ids[&Symbol::end()].clone(),
+            Symbol::EndOfNonTerminalExtra,
+            self.symbol_ids[&Symbol::End].clone(),
         );
 
         self.symbol_map = FxHashMap::default();
@@ -215,7 +220,7 @@ impl Generator {
                         if other_symbol < mapping && other_alias == alias {
                             mapping = other_symbol;
                         }
-                    } else if self.metadata_for_symbol(*other_symbol) == (&alias.value, kind) {
+                    } else if self.metadata_for_symbol(*other_symbol) == (alias.value, kind) {
                         mapping = other_symbol;
                         break;
                     }
@@ -225,7 +230,7 @@ impl Generator {
             // should be represented with the same symbol in the public API. Examples:
             // * "<" and token(prec(1, "<"))
             // * "(" and token.immediate("(")
-            else if symbol.is_terminal() {
+            else if matches!(symbol.view(), SymbolView::Terminal(_)) {
                 let metadata = self.metadata_for_symbol(*symbol);
                 for other_symbol in &self.parse_table.symbols {
                     let other_metadata = self.metadata_for_symbol(*other_symbol);
@@ -246,38 +251,49 @@ impl Generator {
 
         for production_info in &self.parse_table.production_infos {
             // Build a list of all field names
-            for field_name in production_info.field_map.keys() {
-                if let Err(i) = self.field_names.binary_search(field_name) {
-                    self.field_names.insert(i, field_name.clone());
+            for &field_name in production_info.field_map.keys() {
+                if let Err(i) = self.field_names.binary_search_by(|&sid| {
+                    self.str_pool
+                        .resolve(sid)
+                        .cmp(self.str_pool.resolve(field_name))
+                }) {
+                    self.field_names.insert(i, field_name);
                 }
             }
 
-            for alias in &production_info.alias_sequence {
-                // Generate a mapping from aliases to C identifiers.
-                if let Some(alias) = &alias {
-                    // Some aliases match an existing symbol in the grammar.
-                    let alias_id = if let Some(existing_symbol) =
-                        self.symbols_for_alias(alias).first()
-                    {
-                        self.symbol_ids[&self.symbol_map[existing_symbol]].clone()
+            // Generate a mapping from aliases to C identifiers.
+            for &alias in production_info.alias_sequence.iter().flatten() {
+                // Some aliases match an existing symbol in the grammar.
+                let alias_id = if let Some(existing_symbol) = self.symbols_for_alias(alias).first()
+                {
+                    self.symbol_ids[&self.symbol_map[existing_symbol]].clone()
+                }
+                // Other aliases don't match any existing symbol, and need their own
+                // identifiers.
+                else {
+                    if let Err(i) = self.unique_aliases.binary_search_by(|candidate| {
+                        self.str_pool
+                            .resolve(candidate.value)
+                            .cmp(self.str_pool.resolve(alias.value))
+                            .then_with(|| candidate.is_named.cmp(&alias.is_named))
+                    }) {
+                        self.unique_aliases.insert(i, alias);
                     }
-                    // Other aliases don't match any existing symbol, and need their own
-                    // identifiers.
-                    else {
-                        if let Err(i) = self.unique_aliases.binary_search(alias) {
-                            self.unique_aliases.insert(i, alias.clone());
-                        }
 
-                        if alias.is_named {
-                            format!("alias_sym_{}", Self::sanitize_identifier(&alias.value))
-                        } else {
-                            format!("anon_alias_sym_{}", Self::sanitize_identifier(&alias.value))
-                        }
-                    };
+                    if alias.is_named {
+                        format!("alias_sym_{}", self.sanitize_identifier(alias.value))
+                    } else {
+                        format!("anon_alias_sym_{}", self.sanitize_identifier(alias.value))
+                    }
+                };
 
-                    self.alias_ids.entry(alias.clone()).or_insert(alias_id);
-                }
+                self.alias_ids.entry(alias).or_insert(alias_id);
             }
+        }
+
+        let symbol_count = self.parse_table.symbols.len() + self.unique_aliases.len();
+        if symbol_count > MAX_SYMBOL_COUNT {
+            Err(RenderError::SymbolCount(symbol_count))?;
         }
 
         for (ix, (symbol, _)) in self.large_character_sets.iter().enumerate() {
@@ -337,6 +353,8 @@ impl Generator {
                 *i <= 1 || s.terminal_entries.len() + s.nonterminal_entries.len() > threshold
             })
             .count();
+
+        Ok(())
     }
 
     fn add_header(&mut self) {
@@ -358,16 +376,16 @@ impl Generator {
         add_line!(self, "#endif");
         add_line!(self, "");
 
-        // Compiling large lexer functions can be very slow. Disabling optimizations
-        // is not ideal, but only a very small fraction of overall parse time is
-        // spent lexing, so the performance impact of this is negligible.
+        // Compiling large lexer functions with optimization can be very slow, so
+        // disable most optimizations for large lexers. GCC 15 and later also
+        // disable jump tables at O0, which makes the lexer much slower at runtime.
         if self.main_lex_table.states.len() > 300 {
             add_line!(self, "#ifdef _MSC_VER");
             add_line!(self, "#pragma optimize(\"\", off)");
             add_line!(self, "#elif defined(__clang__)");
             add_line!(self, "#pragma clang optimize off");
             add_line!(self, "#elif defined(__GNUC__)");
-            add_line!(self, "#pragma GCC optimize (\"O0\")");
+            add_line!(self, "#pragma GCC optimize (\"O0\", \"jump-tables\")");
             add_line!(self, "#endif");
             add_line!(self, "");
         }
@@ -378,16 +396,13 @@ impl Generator {
             .parse_table
             .symbols
             .iter()
-            .filter(|symbol| {
-                if symbol.is_terminal() || symbol.is_eof() {
-                    true
-                } else if symbol.is_external() {
-                    self.syntax_grammar.external_tokens[symbol.index]
-                        .corresponding_internal_token
-                        .is_none()
-                } else {
-                    false
-                }
+            .filter(|symbol| match symbol.view() {
+                SymbolView::Terminal(_) | SymbolView::End => true,
+                SymbolView::External(index) => self.syntax_grammar.external_tokens
+                    [usize::from(index)]
+                .corresponding_internal_token
+                .is_none(),
+                SymbolView::EndOfNonTerminalExtra | SymbolView::NonTerminal(_) => false,
             })
             .count();
 
@@ -439,10 +454,10 @@ impl Generator {
     fn add_symbol_enum(&mut self) {
         add_line!(self, "enum ts_symbol_identifiers {{");
         indent!(self);
-        self.symbol_order.insert(Symbol::end(), 0);
+        self.symbol_order.insert(Symbol::End, 0);
         let mut i = 1;
         for symbol in &self.parse_table.symbols {
-            if *symbol != Symbol::end() {
+            if *symbol != Symbol::End {
                 self.symbol_order.insert(*symbol, i);
                 add_line!(self, "{} = {i},", self.symbol_ids[symbol]);
                 i += 1;
@@ -461,10 +476,11 @@ impl Generator {
         add_line!(self, "static const char * const ts_symbol_names[] = {{");
         indent!(self);
         for symbol in &self.parse_table.symbols {
-            let name = Self::sanitize_string(self.default_aliases.get(symbol).map_or_else(
-                || self.metadata_for_symbol(*symbol).0,
-                |alias| alias.value.as_str(),
-            ));
+            let name = self.sanitize_string(
+                self.default_aliases
+                    .get(symbol)
+                    .map_or_else(|| self.metadata_for_symbol(*symbol).0, |alias| alias.value),
+            );
             add_line!(self, "[{}] = \"{name}\",", self.symbol_ids[symbol]);
         }
         for alias in &self.unique_aliases {
@@ -472,7 +488,7 @@ impl Generator {
                 self,
                 "[{}] = \"{}\",",
                 self.alias_ids[alias],
-                Self::sanitize_string(&alias.value)
+                self.sanitize_string(alias.value)
             );
         }
         dedent!(self);
@@ -509,8 +525,13 @@ impl Generator {
     fn add_field_name_enum(&mut self) {
         add_line!(self, "enum ts_field_identifiers {{");
         indent!(self);
-        for (i, field_name) in self.field_names.iter().enumerate() {
-            add_line!(self, "{} = {},", Self::field_id(field_name), i + 1);
+        for (i, &field_name) in self.field_names.iter().enumerate() {
+            add_line!(
+                self,
+                "{} = {},",
+                Self::field_id(self.str_pool.resolve(field_name)),
+                i + 1
+            );
         }
         dedent!(self);
         add_line!(self, "}};");
@@ -521,7 +542,8 @@ impl Generator {
         add_line!(self, "static const char * const ts_field_names[] = {{");
         indent!(self);
         add_line!(self, "[0] = NULL,");
-        for field_name in &self.field_names {
+        for &field_name in &self.field_names {
+            let field_name = self.str_pool.resolve(field_name);
             add_line!(self, "[{}] = \"{field_name}\",", Self::field_id(field_name));
         }
         dedent!(self);
@@ -613,21 +635,20 @@ impl Generator {
 
     fn add_non_terminal_alias_map(&mut self) {
         let mut alias_ids_by_symbol = FxHashMap::default();
-        for variable in &self.syntax_grammar.variables {
-            for production in &variable.productions {
-                for step in &production.steps {
-                    if let Some(alias) = &step.alias
-                        && step.symbol.is_non_terminal()
-                        && Some(alias) != self.default_aliases.get(&step.symbol)
-                        && self.symbol_ids.contains_key(&step.symbol)
-                        && let Some(alias_id) = self.alias_ids.get(alias)
-                    {
-                        let alias_ids =
-                            alias_ids_by_symbol.entry(step.symbol).or_insert(Vec::new());
-                        if let Err(i) = alias_ids.binary_search(&alias_id) {
-                            alias_ids.insert(i, alias_id);
-                        }
-                    }
+        // Include appended productions, where inlining can copy an alias onto
+        // the symbols that replace the inlined step.
+        for step in &self.syntax_grammar.steps {
+            if let Some(alias) = step.alias()
+                && matches!(step.symbol().view(), SymbolView::NonTerminal(_))
+                && Some(alias) != self.default_aliases.get(&step.symbol()).copied()
+                && self.symbol_ids.contains_key(&step.symbol())
+                && let Some(alias_id) = self.alias_ids.get(&alias)
+            {
+                let alias_ids = alias_ids_by_symbol
+                    .entry(step.symbol())
+                    .or_insert(Vec::new());
+                if let Err(i) = alias_ids.binary_search(&alias_id) {
+                    alias_ids.insert(i, alias_id);
                 }
             }
         }
@@ -697,9 +718,12 @@ impl Generator {
                 let mut flat_field_map = Vec::with_capacity(production_info.field_map.len());
                 for (field_name, locations) in &production_info.field_map {
                     for location in locations {
-                        flat_field_map.push((field_name.clone(), *location));
+                        flat_field_map.push((*field_name, *location));
                     }
                 }
+                flat_field_map.sort_by(|(a, _), (b, _)| {
+                    self.str_pool.resolve(*a).cmp(self.str_pool.resolve(*b))
+                });
                 let field_map_len = flat_field_map.len();
                 field_map_ids.push((
                     Self::get_field_map_id(
@@ -742,7 +766,7 @@ impl Generator {
                 add!(
                     self,
                     "{{{}, {}",
-                    Self::field_id(&field_name),
+                    Self::field_id(self.str_pool.resolve(field_name)),
                     location.index
                 );
                 if location.inherited {
@@ -788,7 +812,7 @@ impl Generator {
                         ChildType::Aliased(alias) => {
                             self.alias_ids.get(alias).cloned().map_or_else(
                                 || {
-                                    self.symbols_for_alias(alias)
+                                    self.symbols_for_alias(*alias)
                                         .into_iter()
                                         .map(|s| self.symbol_ids.get(&s).cloned())
                                         .collect()
@@ -902,6 +926,10 @@ impl Generator {
             }
         }
 
+        // A null character in the map also matches the end of input, which grammars that use `'\0'`
+        // for it rely on (see `Diagnostic::NullCharacter`).
+        // TODO: During the 0.29 release cycle, keep it out of the map, so it goes through an `!eof`
+        // check like everywhere else.
         if leading_simple_transition_range_count >= 8 {
             add_line!(self, "ADVANCE_MAP(");
             indent!(self);
@@ -944,7 +972,9 @@ impl Generator {
             // the additional checks that need to be performed to match this transition.
             let mut best_large_char_set: Option<(usize, CharacterSet, CharacterSet)> = None;
             if simplified_chars.range_count() >= super::build_tables::LARGE_CHARACTER_RANGE_COUNT {
-                for (ix, (_, set)) in self.large_character_sets.iter().enumerate() {
+                // Prefer the last candidate on ties. Searching backwards lets
+                // us stop as soon as a match needs no additional checks.
+                for (ix, (_, set)) in self.large_character_sets.iter().enumerate().rev() {
                     chars_copy.assign(&simplified_chars);
                     large_set.assign(set);
                     let intersection = chars_copy.remove_intersection(&mut large_set);
@@ -958,11 +988,16 @@ impl Generator {
                         if let Some((_, best_additions, best_removals)) = &best_large_char_set {
                             let best_range_count =
                                 best_additions.range_count() + best_removals.range_count();
-                            if best_range_count < total_range_count {
+                            // Only a set that needs fewer checks replaces the best one, so on
+                            // a tie the set found first wins.
+                            if best_range_count <= total_range_count {
                                 continue;
                             }
                         }
                         best_large_char_set = Some((ix, additions, removals));
+                        if total_range_count == 0 {
+                            break;
+                        }
                     }
                 }
             }
@@ -1024,11 +1059,26 @@ impl Generator {
                 // corresponds to a negated character class in a regex, so it will be more
                 // concise and readable to express it in terms of negated ranges.
                 let is_included = !asserted_chars.contains(char::MAX);
-                if !is_included {
-                    asserted_chars = asserted_chars.negate().add_char('\0');
+                if is_included {
+                    self.add_character_range_conditions(&asserted_chars, true, &line_break);
+                } else {
+                    // A null character in the set matches a null byte, but not the end of input,
+                    // where the lookahead is also 0. Without one, the negation excludes both.
+                    let check_eof = asserted_chars.contains('\0');
+                    let excluded = asserted_chars.negate();
+                    if excluded.is_empty() {
+                        // Every character, so only the end of input is ruled out.
+                        add!(self, "!eof");
+                    } else {
+                        if check_eof {
+                            add!(self, "(!eof && ");
+                        }
+                        self.add_character_range_conditions(&excluded, false, &line_break);
+                        if check_eof {
+                            add!(self, ")");
+                        }
+                    }
                 }
-
-                self.add_character_range_conditions(&asserted_chars, is_included, &line_break);
             }
 
             if has_negative_condition {
@@ -1227,11 +1277,7 @@ impl Generator {
         add_line!(self, "enum ts_external_scanner_symbol_identifiers {{");
         indent!(self);
         for i in 0..self.syntax_grammar.external_tokens.len() {
-            add_line!(
-                self,
-                "{} = {i},",
-                Self::external_token_id(&self.syntax_grammar.external_tokens[i]),
-            );
+            add_line!(self, "{} = {i},", self.external_token_id(i));
         }
         dedent!(self);
         add_line!(self, "}};");
@@ -1252,7 +1298,7 @@ impl Generator {
             add_line!(
                 self,
                 "[{}] = {},",
-                Self::external_token_id(token),
+                self.external_token_id(i),
                 self.symbol_ids[&id_token],
             );
         }
@@ -1272,11 +1318,11 @@ impl Generator {
             if !self.parse_table.external_lex_states[i].is_empty() {
                 add_line!(self, "[{i}] = {{");
                 indent!(self);
-                for token in self.parse_table.external_lex_states[i].iter() {
+                for index in self.parse_table.external_lex_states[i].externals() {
                     add_line!(
                         self,
                         "[{}] = true,",
-                        Self::external_token_id(&self.syntax_grammar.external_tokens[token.index])
+                        self.external_token_id(usize::from(index))
                     );
                 }
                 dedent!(self);
@@ -1290,14 +1336,13 @@ impl Generator {
 
     fn add_parse_table(&mut self) -> RenderResult<()> {
         let mut parse_table_entries = FxHashMap::default();
-        let mut next_parse_action_list_index = 0;
+        let mut next_parse_action_list_index = 0u32;
 
         // Parse action lists zero is for the default value, when a symbol is not valid.
+        // `canonicalize` guarantees pool index 0 is the empty list.
         Self::get_parse_action_list_id(
-            &ParseTableEntry {
-                actions: Vec::new(),
-                reusable: false,
-            },
+            ActionListId::new(0, false),
+            &self.parse_table.action_lists,
             &mut parse_table_entries,
             &mut next_parse_action_list_index,
         );
@@ -1336,15 +1381,16 @@ impl Generator {
                     "[{}] = STATE({}),",
                     self.symbol_ids[symbol],
                     match action {
-                        GotoAction::Goto(state) => *state,
+                        GotoAction::Goto(state) => *state as usize,
                         GotoAction::ShiftExtra => i,
                     }
                 );
             }
 
-            for (symbol, entry) in &terminal_entries {
+            for (symbol, id) in &terminal_entries {
                 let entry_id = Self::get_parse_action_list_id(
-                    entry,
+                    **id,
+                    &self.parse_table.action_lists,
                     &mut parse_table_entries,
                     &mut next_parse_action_list_index,
                 );
@@ -1370,7 +1416,7 @@ impl Generator {
                     .len()
                     .saturating_sub(self.large_state_count),
             );
-            let mut symbols_by_value = FxHashMap::<(usize, SymbolType), Vec<Symbol>>::default();
+            let mut symbols_by_value = FxHashMap::<(u32, SymbolType), Vec<Symbol>>::default();
             for state in self.parse_table.states.iter().skip(self.large_state_count) {
                 small_state_indices.push(next_table_index);
                 symbols_by_value.clear();
@@ -1384,7 +1430,8 @@ impl Generator {
                 // in order to avoid repeating the action.
                 for (symbol, entry) in &terminal_entries {
                     let entry_id = Self::get_parse_action_list_id(
-                        entry,
+                        **entry,
+                        &self.parse_table.action_lists,
                         &mut parse_table_entries,
                         &mut next_parse_action_list_index,
                     );
@@ -1393,11 +1440,11 @@ impl Generator {
                         .or_default()
                         .push(**symbol);
                 }
-                for (symbol, action) in &state.nonterminal_entries {
+                for (symbol, action) in state.nonterminal_entries.iter() {
                     let state_id = match action {
                         GotoAction::Goto(i) => *i,
                         GotoAction::ShiftExtra => {
-                            self.large_state_count + small_state_indices.len() - 1
+                            (self.large_state_count + small_state_indices.len() - 1) as u32
                         }
                     };
                     symbols_by_value
@@ -1458,13 +1505,15 @@ impl Generator {
             add_line!(self, "}};");
             add_line!(self, "");
         }
-        if next_parse_action_list_index >= usize::from(u16::MAX) {
-            Err(RenderError::ParseTable(next_parse_action_list_index))?;
+        if next_parse_action_list_index >= u32::from(u16::MAX) {
+            Err(RenderError::ParseTable(
+                next_parse_action_list_index as usize,
+            ))?;
         }
 
         let mut parse_table_entries = parse_table_entries
             .into_iter()
-            .map(|(entry, i)| (i, entry))
+            .map(|(id, i)| (i, id))
             .collect::<Vec<_>>();
         parse_table_entries.sort_by_key(|(index, _)| *index);
         self.add_parse_action_list(parse_table_entries);
@@ -1472,22 +1521,23 @@ impl Generator {
         Ok(())
     }
 
-    fn add_parse_action_list(&mut self, parse_table_entries: Vec<(usize, ParseTableEntry)>) {
+    fn add_parse_action_list(&mut self, parse_table_entries: Vec<(u32, ActionListId)>) {
         add_line!(
             self,
             "static const TSParseActionEntry ts_parse_actions[] = {{"
         );
         indent!(self);
-        for (i, entry) in parse_table_entries {
+        for (i, id) in parse_table_entries {
+            let actions = self.parse_table.action_lists.get(id);
             add!(
                 self,
                 "  [{i}] = {{.entry = {{.count = {}, .reusable = {}}}}},",
-                entry.actions.len(),
-                entry.reusable
+                actions.len(),
+                id.reusable(),
             );
-            for action in entry.actions {
+            for action in actions {
                 add!(self, " ");
-                match action {
+                match *action {
                     ParseAction::Accept => add!(self, " ACCEPT_INPUT()"),
                     ParseAction::Recover => add!(self, "RECOVER()"),
                     ParseAction::ShiftExtra => add!(self, "SHIFT_EXTRA()"),
@@ -1682,23 +1732,24 @@ impl Generator {
     }
 
     fn get_parse_action_list_id(
-        entry: &ParseTableEntry,
-        parse_table_entries: &mut FxHashMap<ParseTableEntry, usize>,
-        next_parse_action_list_index: &mut usize,
-    ) -> usize {
-        if let Some(&index) = parse_table_entries.get(entry) {
+        id: ActionListId,
+        pool: &ActionListPool,
+        parse_action_list_offsets: &mut FxHashMap<ActionListId, u32>,
+        next_parse_action_list_index: &mut u32,
+    ) -> u32 {
+        if let Some(&index) = parse_action_list_offsets.get(&id) {
             index
         } else {
             let result = *next_parse_action_list_index;
-            parse_table_entries.insert(entry.clone(), result);
-            *next_parse_action_list_index += 1 + entry.actions.len();
+            parse_action_list_offsets.insert(id, result);
+            *next_parse_action_list_index += 1 + pool.get(id).len() as u32;
             result
         }
     }
 
     fn get_field_map_id(
-        flat_field_map: Vec<(String, FieldLocation)>,
-        flat_field_maps: &mut Vec<(usize, Vec<(String, FieldLocation)>)>,
+        flat_field_map: Vec<(StrId, FieldLocation)>,
+        flat_field_maps: &mut Vec<(usize, Vec<(StrId, FieldLocation)>)>,
         next_flat_field_map_index: &mut usize,
     ) -> usize {
         if let Some((index, _)) = flat_field_maps.iter().find(|(_, e)| *e == *flat_field_map) {
@@ -1711,24 +1762,22 @@ impl Generator {
         result
     }
 
-    fn external_token_id(token: &ExternalToken) -> String {
-        format!(
-            "ts_external_token_{}",
-            Self::sanitize_identifier(&token.name)
-        )
+    fn external_token_id(&self, token_idx: usize) -> String {
+        let token = &self.syntax_grammar.external_tokens[token_idx];
+        format!("ts_external_token_{}", self.sanitize_identifier(token.name))
     }
 
     fn assign_symbol_id(&mut self, symbol: Symbol, used_identifiers: &mut FxHashSet<String>) {
         let mut id;
-        if symbol == Symbol::end() {
+        if symbol == Symbol::End {
             id = "ts_builtin_sym_end".to_string();
         } else {
             let (name, kind) = self.metadata_for_symbol(symbol);
             id = match kind {
-                VariableType::Auxiliary => format!("aux_sym_{}", Self::sanitize_identifier(name)),
-                VariableType::Anonymous => format!("anon_sym_{}", Self::sanitize_identifier(name)),
+                VariableType::Auxiliary => format!("aux_sym_{}", self.sanitize_identifier(name)),
+                VariableType::Anonymous => format!("anon_sym_{}", self.sanitize_identifier(name)),
                 VariableType::Hidden | VariableType::Named => {
-                    format!("sym_{}", Self::sanitize_identifier(name))
+                    format!("sym_{}", self.sanitize_identifier(name))
                 }
             };
 
@@ -1750,25 +1799,27 @@ impl Generator {
         format!("field_{field_name}")
     }
 
-    fn metadata_for_symbol(&self, symbol: Symbol) -> (&str, VariableType) {
-        match symbol.kind {
-            SymbolType::End | SymbolType::EndOfNonTerminalExtra => ("end", VariableType::Hidden),
-            SymbolType::NonTerminal => {
-                let variable = &self.syntax_grammar.variables[symbol.index];
-                (&variable.name, variable.kind)
+    fn metadata_for_symbol(&self, symbol: Symbol) -> (StrId, VariableType) {
+        match symbol.view() {
+            SymbolView::End | SymbolView::EndOfNonTerminalExtra => {
+                (StrPool::END_NAME_ID, VariableType::Hidden)
             }
-            SymbolType::Terminal => {
-                let variable = &self.lexical_grammar.variables[symbol.index];
-                (&variable.name, variable.kind)
+            SymbolView::NonTerminal(index) => {
+                let variable = &self.syntax_grammar.variables[usize::from(index)];
+                (variable.name, variable.kind)
             }
-            SymbolType::External => {
-                let token = &self.syntax_grammar.external_tokens[symbol.index];
-                (&token.name, token.kind)
+            SymbolView::Terminal(index) => {
+                let variable = &self.lexical_grammar.variables[usize::from(index)];
+                (variable.name, variable.kind)
+            }
+            SymbolView::External(index) => {
+                let token = &self.syntax_grammar.external_tokens[usize::from(index)];
+                (token.name, token.kind)
             }
         }
     }
 
-    fn symbols_for_alias(&self, alias: &Alias) -> Vec<Symbol> {
+    fn symbols_for_alias(&self, alias: Alias) -> Vec<Symbol> {
         self.parse_table
             .symbols
             .iter()
@@ -1779,13 +1830,14 @@ impl Generator {
                         let (name, kind) = self.metadata_for_symbol(*symbol);
                         name == alias.value && kind == alias.kind()
                     },
-                    |default_alias| default_alias == alias,
+                    |&default_alias| default_alias == alias,
                 )
             })
             .collect()
     }
 
-    fn sanitize_identifier(name: &str) -> String {
+    fn sanitize_identifier(&self, name: StrId) -> String {
+        let name = self.str_pool.resolve(name);
         let mut result = String::with_capacity(name.len());
         for c in name.chars() {
             if c.is_ascii_alphanumeric() || c == '_' {
@@ -1880,7 +1932,8 @@ impl Generator {
         result
     }
 
-    fn sanitize_string(name: &str) -> String {
+    fn sanitize_string(&self, name: StrId) -> String {
+        let name = self.str_pool.resolve(name);
         let mut result = String::with_capacity(name.len());
         for c in name.chars() {
             match c {
@@ -1939,6 +1992,8 @@ impl Generator {
 /// * `default_aliases` - A map describing the global rename rules that should apply. the keys are
 ///   symbols that are *always* aliased in the same way, and the values are the aliases that are
 ///   applied to those symbols.
+/// * `str_pool` - A backing pool for `StrId`-identified strings within `syntax_grammar`,
+///   `lexical_grammar`, and `default_aliases`.
 /// * `abi_version` - The language ABI version that should be generated. Usually you want
 ///   Tree-sitter's current version, but right after making an ABI change, it may be useful to
 ///   generate code with the previous ABI.
@@ -1947,11 +2002,12 @@ impl Generator {
     reason = "all parameters are required for code generation"
 )]
 pub fn render_c_code(
-    name: &str,
+    name: StrId,
     tables: Tables,
     syntax_grammar: SyntaxGrammar,
     lexical_grammar: LexicalGrammar,
     default_aliases: AliasMap,
+    str_pool: StrPool,
     abi_version: usize,
     semantic_version: Option<(u8, u8, u8)>,
     supertype_symbol_map: BTreeMap<Symbol, Vec<ChildType>>,
@@ -1961,7 +2017,7 @@ pub fn render_c_code(
     }
 
     Generator {
-        language_name: name.to_string(),
+        language_name: str_pool.resolve(name).to_string(),
         parse_table: tables.parse_table,
         main_lex_table: tables.main_lex_table,
         keyword_lex_table: tables.keyword_lex_table,
@@ -1977,6 +2033,7 @@ pub fn render_c_code(
             patch,
         }),
         supertype_symbol_map,
+        str_pool,
         ..Default::default()
     }
     .generate()

@@ -8,7 +8,7 @@ fn main() {
     generate_bindings(&out_dir);
 
     fs::copy(
-        "src/wasm/stdlib-symbols.txt",
+        "src/wasm-stdlib/imports.txt",
         out_dir.join("stdlib-symbols.txt"),
     )
     .unwrap();
@@ -19,6 +19,8 @@ fn main() {
     if env::var("CARGO_FEATURE_WASM").is_ok() {
         config
             .define("TREE_SITTER_FEATURE_WASM", "")
+            // Wasmtime is linked statically; avoid DLL imports in its C headers on MSVC.
+            .define("LIBWASM_STATIC", None)
             .define("static_assert(...)", "")
             .include(env::var("DEP_WASMTIME_C_API_INCLUDE").unwrap());
     }
@@ -28,7 +30,10 @@ fn main() {
     let src_path = manifest_path.join("src");
     let wasm_path = src_path.join("wasm");
 
-    if target.starts_with("wasm32-unknown") {
+    // wasm32-unknown-unknown has no libc, so compile in the subset from src/wasm-stdlib, with
+    // allocation coming from wasm_stdlib.rs. wasm32-unknown-emscripten brings its own libc,
+    // so avoid colliding with its symbols.
+    if target == "wasm32-unknown-unknown" {
         configure_wasm_build(&mut config);
     }
 
@@ -38,8 +43,12 @@ fn main() {
         println!("cargo:rerun-if-changed={}", path.to_str().unwrap());
     }
 
+    if !(target.contains("apple") || target.contains("windows") || target.starts_with("wasm")) {
+        config.flag_if_supported("-fno-semantic-interposition");
+    }
+
     config
-        .flag_if_supported("-std=c11")
+        .std("c11")
         .flag_if_supported("-fvisibility=hidden")
         .flag_if_supported("-Wshadow")
         .flag_if_supported("-Wno-unused-parameter")
@@ -64,19 +73,9 @@ fn configure_wasm_build(config: &mut cc::Build) {
             "Environment variable DEP_TREE_SITTER_LANGUAGE_WASM_HEADERS must be set by the language crate"
         );
     };
-    let Ok(wasm_src) = env::var("DEP_TREE_SITTER_LANGUAGE_WASM_SRC").map(PathBuf::from) else {
-        panic!(
-            "Environment variable DEP_TREE_SITTER_LANGUAGE_WASM_SRC must be set by the language crate"
-        );
-    };
-
-    config.include(&wasm_headers);
-    config.files([
-        wasm_src.join("stdio.c"),
-        wasm_src.join("stdlib.c"),
-        wasm_src.join("string.c"),
-        wasm_src.join("wctype.c"),
-    ]);
+    config
+        .define("TREE_SITTER_WASM_STDLIB", "")
+        .include(&wasm_headers);
 }
 
 #[cfg(feature = "bindgen")]

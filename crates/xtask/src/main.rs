@@ -1,6 +1,7 @@
 mod benchmark;
 mod build_wasm;
 mod bump;
+mod check_regex_error_kinds;
 mod check_wasm_exports;
 mod clippy;
 mod embed_sources;
@@ -29,6 +30,8 @@ enum Commands {
     BuildWasmStdlib,
     /// Bumps the version of the workspace.
     BumpVersion(BumpVersion),
+    /// Checks that `RegexErrorKind` still mirrors `regex_syntax`'s error kinds.
+    CheckRegexErrorKinds,
     /// Checks that Wasm exports are synced.
     CheckWasmExports(CheckWasmExports),
     /// Runs `cargo clippy`.
@@ -49,8 +52,12 @@ enum Commands {
     Test(Test),
     /// Run the Wasm test suite
     TestWasm,
+    /// Test the Rust binding in a WebAssembly web environment.
+    TestRustWasmWeb,
     /// Upgrade the wasmtime dependency.
     UpgradeWasmtime(UpgradeWasmtime),
+    /// Refresh the vendored Wasm standard-library sources.
+    VendorWasmStdlib,
 }
 
 #[derive(Args)]
@@ -67,6 +74,9 @@ struct Benchmark {
     /// Whether to run the benchmarks in debug mode.
     #[arg(long, short = 'g')]
     debug: bool,
+    /// Benchmark Wasm grammars instead of native grammars.
+    #[arg(long)]
+    wasm: bool,
 }
 
 #[derive(Args)]
@@ -168,8 +178,6 @@ struct UpgradeWasmtime {
     version: Version,
 }
 
-const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
-const BUILD_SHA: Option<&str> = option_env!("BUILD_SHA");
 const EMSCRIPTEN_VERSION: &str = include_str!("../../loader/emscripten-version").trim_ascii();
 const EMSCRIPTEN_TAG: &str = concat!(
     "docker.io/emscripten/emsdk:",
@@ -194,12 +202,6 @@ fn main() {
 }
 
 fn run() -> Result<()> {
-    let version = BUILD_SHA.map_or_else(
-        || BUILD_VERSION.to_string(),
-        |build_sha| format!("{BUILD_VERSION} ({build_sha})"),
-    );
-    let version: &'static str = Box::leak(version.into_boxed_str());
-
     let cli = clap::Command::new("xtask")
         .help_template(
             "\
@@ -210,7 +212,7 @@ fn run() -> Result<()> {
 {all-args}{after-help}
 ",
         )
-        .version(version)
+        .version(env!("CARGO_PKG_VERSION"))
         .subcommand_required(true)
         .arg_required_else_help(true)
         .disable_help_subcommand(true)
@@ -222,6 +224,7 @@ fn run() -> Result<()> {
         Commands::BuildWasm(build_wasm_options) => build_wasm::run_wasm(&build_wasm_options)?,
         Commands::BuildWasmStdlib => build_wasm::run_wasm_stdlib()?,
         Commands::BumpVersion(bump_options) => bump::run(bump_options)?,
+        Commands::CheckRegexErrorKinds => check_regex_error_kinds::run()?,
         Commands::CheckWasmExports(check_options) => check_wasm_exports::run(&check_options)?,
         Commands::Clippy(clippy_options) => clippy::run(&clippy_options)?,
         Commands::FetchEmscripten => fetch::run_emscripten()?,
@@ -236,9 +239,11 @@ fn run() -> Result<()> {
         Commands::GenerateWasmExports => generate::run_wasm_exports()?,
         Commands::Test(test_options) => test::run(&test_options)?,
         Commands::TestWasm => test::run_wasm()?,
+        Commands::TestRustWasmWeb => test::run_rust_wasm_web()?,
         Commands::UpgradeWasmtime(upgrade_wasmtime_options) => {
             upgrade_wasmtime::run(&upgrade_wasmtime_options)?;
         }
+        Commands::VendorWasmStdlib => build_wasm::vendor_wasm_stdlib()?,
     }
 
     Ok(())

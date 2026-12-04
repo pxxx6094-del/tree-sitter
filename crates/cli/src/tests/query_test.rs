@@ -1,26 +1,27 @@
-use std::{env, fmt::Write, ops::ControlFlow, sync::LazyLock};
+use std::{cell::Cell, env, fmt::Write, ops::ControlFlow, sync::LazyLock};
 
 use indoc::indoc;
-use rand::{SeedableRng, prelude::StdRng};
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{
     CaptureQuantifier, InputEdit, Language, Node, Parser, Point, Query, QueryCursor,
-    QueryCursorOptions, QueryError, QueryErrorKind, QueryPredicate, QueryPredicateArg,
-    QueryProperty, Range,
+    QueryCursorOptions, QueryCursorState, QueryError, QueryErrorKind, QueryPredicate,
+    QueryPredicateArg, QueryProperty, Range,
 };
 use tree_sitter_generate::load_grammar_file;
-use unindent::Unindent;
 
 use super::helpers::{
     allocations,
     fixtures::{get_language, get_test_language},
     query_helpers::{Match, Pattern, assert_query_matches},
 };
-use crate::tests::{
-    ITERATION_COUNT, generate_parser,
-    helpers::{
-        fixtures::get_test_fixture_language,
-        query_helpers::{collect_captures, collect_matches},
+use crate::{
+    fuzz::random::Rand,
+    tests::{
+        ITERATION_COUNT, generate_parser,
+        helpers::{
+            fixtures::get_test_fixture_language,
+            query_helpers::{collect_captures, collect_matches},
+        },
     },
 };
 
@@ -257,6 +258,61 @@ fn test_query_errors_on_invalid_syntax() {
 }
 
 #[test]
+fn test_query_rejects_excessive_pattern_depth() {
+    let language = get_test_fixture_language("basic_cst");
+    let nesting = 300;
+    let source = "(_ ".repeat(nesting) + "_" + &")".repeat(nesting);
+    let error = Query::new(&language, &source).unwrap_err();
+
+    assert_eq!(error.kind, QueryErrorKind::Structure);
+}
+
+#[test]
+fn test_query_errors_on_anchor_at_group_edge() {
+    allocations::record(|| {
+        let language = get_language("javascript");
+
+        // Anchors between siblings, or at the first/last position of a *node*
+        // pattern, are valid.
+        assert!(Query::new(&language, "((_) . (_))").is_ok());
+        assert!(Query::new(&language, "(program (_) (_) .)").is_ok());
+        assert!(Query::new(&language, "(program (_)* @x . (_))").is_ok());
+
+        // A `.` at the edge of a *group* is rejected. A group is not a node, so it
+        // has no last child to anchor, and there is no sibling within the group to
+        // anchor to.
+        assert_eq!(
+            Query::new(&language, "((_) .)").unwrap_err(),
+            QueryError {
+                row: 0,
+                offset: 5,
+                column: 5,
+                kind: QueryErrorKind::Syntax,
+                message: [
+                    "((_) .)", //
+                    "     ^"
+                ]
+                .join("\n")
+            }
+        );
+        assert_eq!(
+            Query::new(&language, "(program ((_)+ .)? (_))").unwrap_err(),
+            QueryError {
+                row: 0,
+                offset: 15,
+                column: 15,
+                kind: QueryErrorKind::Syntax,
+                message: [
+                    "(program ((_)+ .)? (_))", //
+                    "               ^"
+                ]
+                .join("\n")
+            }
+        );
+    });
+}
+
+#[test]
 fn test_query_errors_on_invalid_symbols() {
     allocations::record(|| {
         let language = get_language("javascript");
@@ -369,6 +425,26 @@ fn test_query_errors_on_invalid_symbols() {
                 column: 0,
                 kind: QueryErrorKind::Field,
                 message: "\"fakefield\"".to_string()
+            }
+        );
+        assert_eq!(
+            Query::new(&language, "(ERR)").unwrap_err(),
+            QueryError {
+                row: 0,
+                offset: 1,
+                column: 1,
+                kind: QueryErrorKind::NodeType,
+                message: "\"ERR\"".to_string(),
+            }
+        );
+        assert_eq!(
+            Query::new(&language, "(MISS)").unwrap_err(),
+            QueryError {
+                row: 0,
+                offset: 1,
+                column: 1,
+                kind: QueryErrorKind::NodeType,
+                message: "\"MISS\"".to_string(),
             }
         );
     });
@@ -1178,6 +1254,209 @@ fn test_query_matches_with_immediate_siblings() {
 }
 
 #[test]
+fn test_query_matches_with_anchor_after_zero_quantifier() {
+    allocations::record(|| {
+        let language = get_language("javascript");
+        let query = Query::new(
+            &language,
+            "(program (comment)* @doc . (function_declaration name: (identifier) @name))",
+        )
+        .unwrap();
+
+        // No comments and the function is not the first child. An anchor after a
+        // zero-matched quantifier is vacuous, so the function still matches.
+        assert_query_matches(
+            &language,
+            &query,
+            "
+class X {}
+function foo() {}
+",
+            &[(0, vec![("name", "foo")])],
+        );
+
+        // With at least one comment the anchor applies, so the comments must
+        // immediately precede the function.
+        assert_query_matches(
+            &language,
+            &query,
+            "
+// c
+function foo() {}
+",
+            &[(0, vec![("doc", "// c"), ("name", "foo")])],
+        );
+    });
+}
+
+#[test]
+fn test_query_matches_with_anchor_after_nested_zero_quantifier() {
+    allocations::record(|| {
+        let language = get_language("javascript");
+        let query = Query::new(
+            &language,
+            r#"
+            (_
+              (field_definition
+                property: (_) @name
+                value: (_)? @value
+              ) @field
+              .
+              ";" @semicolon
+            )
+            "#,
+        )
+        .unwrap();
+
+        assert_query_matches(
+            &language,
+            &query,
+            "class Foo { bar; baz = 0; }",
+            &[
+                (
+                    0,
+                    vec![("field", "bar"), ("name", "bar"), ("semicolon", ";")],
+                ),
+                (
+                    0,
+                    vec![
+                        ("field", "baz = 0"),
+                        ("name", "baz"),
+                        ("value", "0"),
+                        ("semicolon", ";"),
+                    ],
+                ),
+            ],
+        );
+    });
+}
+
+#[test]
+fn test_query_matches_with_last_child_anchor_after_optional() {
+    allocations::record(|| {
+        let language = get_language("c");
+        let query = Query::new(
+            &language,
+            "(preproc_if (preproc_def)+ @def . (preproc_else)? @else .)",
+        )
+        .unwrap();
+
+        // The optional `(preproc_else)?` is absent, so the trailing anchor's
+        // last-child requirement transfers to the last `preproc_def`. A trailing
+        // comment means the def is not the last child, so nothing matches.
+        assert_query_matches(
+            &language,
+            &query,
+            "
+#if X
+#define A
+// c
+#endif
+",
+            &[],
+        );
+
+        // With the def as the last child, the (else-less) match is allowed.
+        assert_query_matches(
+            &language,
+            &query,
+            "
+#if X
+#define A
+#endif
+",
+            &[(0, vec![("def", "#define A\n")])],
+        );
+    });
+}
+
+#[test]
+fn test_query_matches_with_anchors_on_both_sides_of_zero_quantifier() {
+    allocations::record(|| {
+        let language = get_language("javascript");
+        let query = Query::new(
+            &language,
+            "(program (lexical_declaration) @a . (comment)* . (function_declaration) @b)",
+        )
+        .unwrap();
+
+        // Anchors on both sides of a zero-matched quantifier collapse into a single
+        // adjacency constraint: with no comments, the declaration must be immediately
+        // followed by the function.
+        assert_query_matches(
+            &language,
+            &query,
+            "
+const a = 1;
+const b = 2;
+function foo() {}
+",
+            &[(0, vec![("a", "const b = 2;"), ("b", "function foo() {}")])],
+        );
+
+        // With a comment present the quantifier is non-zero, so the anchors apply
+        // normally: the comment must sit immediately between the declaration and the
+        // function.
+        assert_query_matches(
+            &language,
+            &query,
+            "
+const b = 2;
+// c
+function foo() {}
+",
+            &[(0, vec![("a", "const b = 2;"), ("b", "function foo() {}")])],
+        );
+    });
+}
+
+#[test]
+fn test_query_matches_with_leading_anchor_before_zero_quantifier() {
+    allocations::record(|| {
+        let language = get_language("c");
+        let query = Query::new(
+            &language,
+            "(translation_unit . (comment)* (function_definition) @f)",
+        )
+        .unwrap();
+
+        // The leading `.` anchors the comment run to the parent's first child. When the
+        // run matches zero comments, that first-child requirement transfers to the
+        // function, so it matches only when it is itself the first child.
+        assert_query_matches(
+            &language,
+            &query,
+            "
+int main() {}
+",
+            &[(0, vec![("f", "int main() {}")])],
+        );
+
+        // The function is the second child, so with no leading comments it must not match.
+        assert_query_matches(
+            &language,
+            &query,
+            "
+int a;
+int main() {}
+",
+            &[],
+        );
+
+        // With a leading comment the run starts at the first child and the function follows.
+        assert_query_matches(
+            &language,
+            &query,
+            "
+// c
+int main() {}
+",
+            &[(0, vec![("f", "int main() {}")])],
+        );
+    });
+}
+
+#[test]
 fn test_query_matches_with_last_named_child() {
     allocations::record(|| {
         let language = get_language("c");
@@ -1345,6 +1624,35 @@ fn test_query_matches_with_repeated_leaf_nodes() {
                 ),
                 (1, vec![("doc", "// eight"), ("name", "d")]),
             ],
+        );
+    });
+}
+
+#[test]
+fn test_query_matches_optional_capture_before_uncaptured_required_sibling() {
+    allocations::record(|| {
+        let language = get_language("rust");
+        let query = Query::new(&language, "(block (line_comment)? @doc (line_comment))").unwrap();
+
+        // The optional `(line_comment)? @doc` before an *uncaptured* required
+        // `(line_comment)` yields two candidate completions at the block:
+        //     - one where the optional captured `// a` (the required node is then `// b`),
+        //     - one where the optional matched zero (the required node absorbs `// a`,
+        //     leaving `@doc` unbound).
+        // The zero-match completion's captures are a strict subset of the other's, so the
+        // longest-match rule must drop it (there is exactly one match). This regressed when
+        // the dedup pass gained an early-break. Without the accompanying capture-position
+        // sort, the break skips the subset "loser" and it leaks as an extra empty match.
+        assert_query_matches(
+            &language,
+            &query,
+            "
+            fn f() {
+                // a
+                // b
+            }
+            ",
+            &[(0, vec![("doc", "// a")])],
         );
     });
 }
@@ -1587,6 +1895,148 @@ fn test_query_matches_with_leading_zero_or_more_repeated_leaf_nodes() {
                 (
                     0,
                     vec![("doc", "// four"), ("doc", "// five"), ("name", "e")],
+                ),
+            ],
+        );
+    });
+}
+
+#[test]
+fn test_matches_with_anchor_sibling_inside_parent() {
+    allocations::record(|| {
+        let language = get_language("rust");
+
+        let query = Query::new(
+            &language,
+            "
+            (source_file
+                (line_comment)
+                .
+                (function_item
+                    name: (identifier) @name)
+            )",
+        )
+        .unwrap();
+
+        assert_query_matches(
+            &language,
+            &query,
+            "
+            // A
+            fn a() {}
+
+            // B
+            fn b() {}
+            ",
+            &[(0, vec![("name", "a")]), (0, vec![("name", "b")])],
+        );
+    });
+}
+
+#[test]
+fn test_matches_with_anchor_sibling_with_quantifier_inside_parent() {
+    allocations::record(|| {
+        let language = get_language("rust");
+
+        let query = Query::new(
+            &language,
+            "
+            (source_file
+                (line_comment)+
+                .
+                (function_item
+                    name: (identifier) @name)
+            )",
+        )
+        .unwrap();
+
+        assert_query_matches(
+            &language,
+            &query,
+            "
+            // A
+            fn a() {}
+
+            // B
+            fn b() {}
+            ",
+            &[(0, vec![("name", "a")]), (0, vec![("name", "b")])],
+        );
+    });
+}
+
+#[test]
+fn test_matches_with_anchor_sibling_with_quantifier_captured_inside_parent() {
+    allocations::record(|| {
+        let language = get_language("rust");
+
+        let query = Query::new(
+            &language,
+            "
+            (source_file
+                (line_comment)+ @doc
+                .
+                (function_item
+                    name: (identifier) @name)
+            )",
+        )
+        .unwrap();
+
+        assert_query_matches(
+            &language,
+            &query,
+            "
+            // A
+            fn a() {}
+
+            // B
+            fn b() {}
+            ",
+            &[
+                (0, vec![("doc", "// A"), ("name", "a")]),
+                (0, vec![("doc", "// B"), ("name", "b")]),
+            ],
+        );
+    });
+}
+
+#[test]
+fn test_matches_anchored_quantified_sibling_inside_parent() {
+    allocations::record(|| {
+        let language = get_language("c");
+        let query = Query::new(
+            &language,
+            "(translation_unit (comment)* @comment . (declaration) @decl)",
+        )
+        .unwrap();
+        assert_query_matches(
+            &language,
+            &query,
+            "
+void foo() {}
+
+// this one has
+// two comments
+extern int baz;
+
+// this one has a comment
+extern int bar;
+",
+            &[
+                (
+                    0,
+                    vec![
+                        ("comment", "// this one has"),
+                        ("comment", "// two comments"),
+                        ("decl", "extern int baz;"),
+                    ],
+                ),
+                (
+                    0,
+                    vec![
+                        ("comment", "// this one has a comment"),
+                        ("decl", "extern int bar;"),
+                    ],
                 ),
             ],
         );
@@ -2230,7 +2680,7 @@ fn test_query_matches_within_point_range() {
         let language = get_language("javascript");
         let query = Query::new(&language, "(identifier) @element").unwrap();
 
-        let source = "
+        let source = indoc! {"
             [
               a, b,
               c, d,
@@ -2239,19 +2689,18 @@ fn test_query_matches_within_point_range() {
               i, j,
               k, l,
             ]
-        "
-        .unindent();
+        "};
 
         let mut parser = Parser::new();
         parser.set_language(&language).unwrap();
-        let tree = parser.parse(&source, None).unwrap();
+        let tree = parser.parse(source, None).unwrap();
         let mut cursor = QueryCursor::new();
 
         let matches = cursor
             .set_point_range(Point::new(1, 0)..Point::new(2, 3))
             .matches(&query, tree.root_node(), source.as_bytes());
         assert_eq!(
-            collect_matches(matches, &query, &source),
+            collect_matches(matches, &query, source),
             &[
                 (0, vec![("element", "a")]),
                 (0, vec![("element", "b")]),
@@ -2263,7 +2712,7 @@ fn test_query_matches_within_point_range() {
             .set_point_range(Point::new(2, 0)..Point::new(3, 3))
             .matches(&query, tree.root_node(), source.as_bytes());
         assert_eq!(
-            collect_matches(matches, &query, &source),
+            collect_matches(matches, &query, source),
             &[
                 (0, vec![("element", "c")]),
                 (0, vec![("element", "d")]),
@@ -2276,7 +2725,7 @@ fn test_query_matches_within_point_range() {
             .set_point_range(Point::new(4, 1)..Point::new(0, 0))
             .matches(&query, tree.root_node(), source.as_bytes());
         assert_eq!(
-            collect_matches(matches, &query, &source),
+            collect_matches(matches, &query, source),
             &[
                 (0, vec![("element", "g")]),
                 (0, vec![("element", "h")]),
@@ -2489,7 +2938,7 @@ fn test_query_matches_with_wildcard_at_root_intersecting_byte_range() {
         );
 
         while let Some(mat) = match_iter.next() {
-            if let Some(capture) = mat.captures.first() {
+            if let Some(capture) = mat.captures().first() {
                 matches.push(capture.node.kind());
             }
         }
@@ -2505,7 +2954,7 @@ fn test_query_matches_with_wildcard_at_root_intersecting_byte_range() {
         );
 
         while let Some(mat) = match_iter.next() {
-            if let Some(capture) = mat.captures.first() {
+            if let Some(capture) = mat.captures().first() {
                 matches.push(capture.node.kind());
             }
         }
@@ -2521,7 +2970,7 @@ fn test_query_matches_with_wildcard_at_root_intersecting_byte_range() {
         );
 
         while let Some(mat) = match_iter.next() {
-            if let Some(capture) = mat.captures.first() {
+            if let Some(capture) = mat.captures().first() {
                 matches.push(capture.node.kind());
             }
         }
@@ -2579,7 +3028,7 @@ fn test_query_captures_within_byte_range_assigned_after_iterating() {
         let mut results = Vec::new();
         let mut first_five = captures.by_ref().take(5);
         while let Some((mat, capture_ix)) = first_five.next() {
-            let capture = mat.captures[*capture_ix];
+            let capture = mat.captures()[*capture_ix];
             results.push((
                 query.capture_names()[capture.index as usize],
                 &source[capture.node.byte_range()],
@@ -2602,7 +3051,7 @@ fn test_query_captures_within_byte_range_assigned_after_iterating() {
         results.clear();
         captures.set_byte_range(source.find("Ok").unwrap()..source.len());
         while let Some((mat, capture_ix)) = captures.next() {
-            let capture = mat.captures[*capture_ix];
+            let capture = mat.captures()[*capture_ix];
             results.push((
                 query.capture_names()[capture.index as usize],
                 &source[capture.node.byte_range()],
@@ -2631,7 +3080,7 @@ fn test_query_matches_within_range_of_long_repetition() {
         )
         .unwrap();
 
-        let source = "
+        let source = indoc! {"
             fn zero() {}
             fn one() {}
             fn two() {}
@@ -2645,20 +3094,19 @@ fn test_query_matches_within_range_of_long_repetition() {
             fn ten() {}
             fn eleven() {}
             fn twelve() {}
-        "
-        .unindent();
+        "};
 
         let mut parser = Parser::new();
         let mut cursor = QueryCursor::new();
 
         parser.set_language(&language).unwrap();
-        let tree = parser.parse(&source, None).unwrap();
+        let tree = parser.parse(source, None).unwrap();
 
         let matches = cursor
             .set_point_range(Point::new(8, 0)..Point::new(20, 0))
             .matches(&query, tree.root_node(), source.as_bytes());
         assert_eq!(
-            collect_matches(matches, &query, &source),
+            collect_matches(matches, &query, source),
             &[
                 (0, vec![("fn-name", "eight")]),
                 (0, vec![("fn-name", "nine")]),
@@ -2683,7 +3131,7 @@ fn test_query_matches_contained_within_range() {
         )
         .unwrap();
 
-        let source = r#"
+        let source = indoc! {r#"
             [
                 {"key1": "value1"},
                 {"key2": "value2"},
@@ -2698,12 +3146,11 @@ fn test_query_matches_contained_within_range() {
                 {"key11": "value11"},
                 {"key12": "value12"},
             ]
-        "#
-        .unindent();
+        "#};
 
         let mut parser = Parser::new();
         parser.set_language(&language).unwrap();
-        let tree = parser.parse(&source, None).unwrap();
+        let tree = parser.parse(source, None).unwrap();
 
         let expected_matches = [
             (1, vec![("l_brace", "{"), ("r_brace", "}")]),
@@ -2714,7 +3161,7 @@ fn test_query_matches_contained_within_range() {
             let matches = cursor
                 .set_containing_point_range(Point::new(5, 0)..Point::new(7, 0))
                 .matches(&query, tree.root_node(), source.as_bytes());
-            assert_eq!(collect_matches(matches, &query, &source), &expected_matches);
+            assert_eq!(collect_matches(matches, &query, source), &expected_matches);
         }
         {
             let mut cursor = QueryCursor::new();
@@ -2723,7 +3170,7 @@ fn test_query_matches_contained_within_range() {
                 tree.root_node(),
                 source.as_bytes(),
             );
-            assert_eq!(collect_matches(matches, &query, &source), &expected_matches);
+            assert_eq!(collect_matches(matches, &query, source), &expected_matches);
         }
     });
 }
@@ -2901,7 +3348,7 @@ fn test_query_matches_with_captured_wildcard_at_root() {
 
         while let Some(m) = match_iter.next() {
             let captures = m
-                .captures
+                .captures()
                 .iter()
                 .map(|c| {
                     (
@@ -3882,7 +4329,7 @@ fn test_query_captures_with_matches_removed() {
 
         let mut captures = cursor.captures(&query, tree.root_node(), source.as_bytes());
         while let Some((m, i)) = captures.next() {
-            let capture = m.captures[*i];
+            let capture = m.captures()[*i];
             let text = capture.node.utf8_text(source.as_bytes()).unwrap();
             if text == "a" {
                 m.remove();
@@ -3927,7 +4374,7 @@ fn test_query_captures_with_matches_removed_before_they_finish() {
         let mut captured_strings = Vec::new();
         let mut captures = cursor.captures(&query, tree.root_node(), source.as_bytes());
         while let Some((m, i)) = captures.next() {
-            let capture = m.captures[*i];
+            let capture = m.captures()[*i];
             let text = capture.node.utf8_text(source.as_bytes()).unwrap();
             if text == "as" {
                 m.remove();
@@ -3968,18 +4415,18 @@ fn test_query_captures_and_matches_iterators_are_fused() {
         let mut cursor = QueryCursor::new();
         let mut captures = cursor.captures(&query, tree.root_node(), source.as_bytes());
 
-        assert_eq!(captures.next().unwrap().0.captures[0].index, 0);
-        assert_eq!(captures.next().unwrap().0.captures[0].index, 0);
-        assert_eq!(captures.next().unwrap().0.captures[0].index, 0);
+        assert_eq!(captures.next().unwrap().0.captures()[0].index, 0);
+        assert_eq!(captures.next().unwrap().0.captures()[0].index, 0);
+        assert_eq!(captures.next().unwrap().0.captures()[0].index, 0);
         assert!(captures.next().is_none());
         assert!(captures.next().is_none());
         assert!(captures.next().is_none());
         drop(captures);
 
         let mut matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
-        assert_eq!(matches.next().unwrap().captures[0].index, 0);
-        assert_eq!(matches.next().unwrap().captures[0].index, 0);
-        assert_eq!(matches.next().unwrap().captures[0].index, 0);
+        assert_eq!(matches.next().unwrap().captures()[0].index, 0);
+        assert_eq!(matches.next().unwrap().captures()[0].index, 0);
+        assert_eq!(matches.next().unwrap().captures()[0].index, 0);
         assert!(matches.next().is_none());
         assert!(matches.next().is_none());
         assert!(matches.next().is_none());
@@ -4159,7 +4606,7 @@ fn test_query_lifetime_is_separate_from_nodes_lifetime() {
                 .matches(&query, node, source.as_bytes())
                 .next()
                 .unwrap()
-                .captures[0]
+                .captures()[0]
                 .node
         }
 
@@ -4180,7 +4627,7 @@ fn test_query_lifetime_is_separate_from_nodes_lifetime() {
                 .next()
                 .unwrap()
                 .0
-                .captures[0]
+                .captures()[0]
                 .node
         }
 
@@ -4194,7 +4641,7 @@ fn test_query_with_no_patterns() {
     allocations::record(|| {
         let language = get_language("javascript");
         let query = Query::new(&language, "").unwrap();
-        assert!(query.capture_names().is_empty());
+        assert_eq!(query.capture_names(), [] as [&str; 0]);
         assert_eq!(query.pattern_count(), 0);
     });
 }
@@ -4268,6 +4715,54 @@ fn test_query_disable_pattern() {
 }
 
 #[test]
+fn test_query_deep_clone() {
+    allocations::record(|| {
+        let language = get_language("javascript");
+        let query = Query::new(
+            &language,
+            "
+                (function_declaration
+                    name: (identifier) @name)
+                (function_declaration
+                    body: (statement_block) @body)
+            ",
+        )
+        .unwrap();
+
+        let mut clone = query.deep_clone();
+        clone.disable_pattern(1);
+
+        let source = "function foo() { return 1; }";
+        let mut parser = Parser::new();
+        parser.set_language(&language).unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let mut cursor = QueryCursor::new();
+
+        // The clone with pattern 1 disabled only produces the @name match.
+        let clone_matches = collect_matches(
+            cursor.matches(&clone, tree.root_node(), source.as_bytes()),
+            &clone,
+            source,
+        );
+        assert_eq!(clone_matches, &[(0, vec![("name", "foo")])]);
+
+        // The original is unaffected and still produces both @name and @body.
+        let original_matches = collect_matches(
+            cursor.matches(&query, tree.root_node(), source.as_bytes()),
+            &query,
+            source,
+        );
+        assert_eq!(
+            original_matches,
+            &[
+                (0, vec![("name", "foo")]),
+                (1, vec![("body", "{ return 1; }")]),
+            ]
+        );
+    });
+}
+
+#[test]
 fn test_query_alternative_predicate_prefix() {
     allocations::record(|| {
         let language = get_language("c");
@@ -4322,8 +4817,7 @@ fn test_query_random() {
         let end_seed = start_seed + *ITERATION_COUNT;
 
         for seed in start_seed..(start_seed + end_seed) {
-            let seed = seed as u64;
-            let mut rand = StdRng::seed_from_u64(seed);
+            let mut rand = Rand::new(seed);
             let (pattern_ast, _) = Pattern::random_pattern_in_tree(&pattern_tree, &mut rand);
             let pattern = pattern_ast.to_string();
             let expected_matches = pattern_ast.matches_in_tree(&test_tree);
@@ -4342,7 +4836,7 @@ fn test_query_random() {
                 let transformed_match = Match {
                     last_node: None,
                     captures: mat
-                        .captures
+                        .captures()
                         .iter()
                         .map(|c| (query.capture_names()[c.index as usize], c.node))
                         .collect::<Vec<_>>(),
@@ -5356,10 +5850,10 @@ fn test_consecutive_zero_or_modifiers() {
         let mut len_1 = false;
 
         while let Some(m) = matches.next() {
-            if m.captures.len() == 3 {
+            if m.captures().len() == 3 {
                 len_3 = true;
             }
-            if m.captures.len() == 1 {
+            if m.captures().len() == 1 {
                 len_1 = true;
             }
         }
@@ -5421,7 +5915,7 @@ fn test_query_max_start_depth_more() {
         let query = Query::new(&language, "(compound_statement) @capture").unwrap();
 
         let mut matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
-        let node = matches.next().unwrap().captures[0].node;
+        let node = matches.next().unwrap().captures()[0].node;
         assert_eq!(node.kind(), "compound_statement");
 
         for row in rows {
@@ -5593,33 +6087,215 @@ fn test_query_execution_with_timeout() {
     let mut parser = Parser::new();
     parser.set_language(&language).unwrap();
 
-    let source_code = "function foo() { while (true) { } }\n".repeat(1000);
+    let count = 10_000;
+    let source_code = "function foo() { while (true) { } }\n".repeat(count);
     let tree = parser.parse(&source_code, None).unwrap();
 
     let query = Query::new(&language, "(function_declaration) @function").unwrap();
-    let mut cursor = QueryCursor::new();
-
     let start_time = std::time::Instant::now();
+    let mut progress_callback = |_: &QueryCursorState| {
+        if start_time.elapsed().as_micros() > 1000 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    let mut cursor = QueryCursor::new();
     let matches = cursor
         .matches_with_options(
             &query,
             tree.root_node(),
             source_code.as_bytes(),
-            QueryCursorOptions::new().progress_callback(&mut |_| {
-                if start_time.elapsed().as_micros() > 1000 {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                }
-            }),
+            QueryCursorOptions::new().progress_callback(&mut progress_callback),
         )
         .count();
-    assert!(matches < 1000);
+    assert!(matches < count);
 
     let matches = cursor
         .matches(&query, tree.root_node(), source_code.as_bytes())
         .count();
-    assert_eq!(matches, 1000);
+    assert_eq!(matches, count);
+}
+
+#[test]
+fn test_query_progress_callback_lives_as_long_as_matches() {
+    let language = get_language("javascript");
+    let mut parser = Parser::new();
+    parser.set_language(&language).unwrap();
+
+    let source_code = "function foo() {}\n".repeat(1000);
+    let tree = parser.parse(&source_code, None).unwrap();
+    let query = Query::new(&language, "(function_declaration) @function").unwrap();
+
+    let mut cursor = QueryCursor::new();
+    let mut callback_was_called = false;
+    let mut progress_callback = |_: &QueryCursorState| {
+        callback_was_called = true;
+        ControlFlow::Continue(())
+    };
+    let matches = cursor.matches_with_options(
+        &query,
+        tree.root_node(),
+        source_code.as_bytes(),
+        QueryCursorOptions::new().progress_callback(&mut progress_callback),
+    );
+
+    assert_eq!(matches.count(), 1000);
+    assert!(callback_was_called);
+}
+
+#[test]
+fn test_query_captures_progress_callback_stops_behind_an_open_match() {
+    let language = get_language("javascript");
+    let mut parser = Parser::new();
+    parser.set_language(&language).unwrap();
+
+    let numbers = (0..1000).map(|i| i.to_string()).collect::<Vec<_>>();
+    let source_code = format!("[{}];", numbers.join(","));
+    let tree = parser.parse(&source_code, None).unwrap();
+
+    // The first pattern stays in progress until the array ends, so every number
+    // capture finishes behind it.
+    let query = Query::new(
+        &language,
+        "(array (number) @first (string)) (number) @number",
+    )
+    .unwrap();
+
+    let mut calls = 0;
+    let mut progress_callback = |_: &QueryCursorState| {
+        calls += 1;
+        ControlFlow::Break(())
+    };
+    let mut cursor = QueryCursor::new();
+    let captures = cursor
+        .captures_with_options(
+            &query,
+            tree.root_node(),
+            source_code.as_bytes(),
+            QueryCursorOptions::new().progress_callback(&mut progress_callback),
+        )
+        .count();
+
+    assert!(captures < 1000);
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn test_query_captures_progress_callback_discards_in_progress_matches() {
+    let language = get_language("json");
+    let mut parser = Parser::new();
+    parser.set_language(&language).unwrap();
+
+    // Within each element, the first pattern holds back the second pattern's captures
+    // until the inner array ends. The second pattern then stays in progress, but
+    // definite, until the element itself ends.
+    let element = format!("[[{{\"a\":1}},1,2],{}]", ["true"; 12].join(","));
+    let source_code = format!("[{}]", vec![element; 50].join(","));
+    let tree = parser.parse(&source_code, None).unwrap();
+    let query = Query::new(
+        &language,
+        r#"
+        (array (object) @object (string))
+        (array (array (number) @number) "]" @close)
+        (number) @n
+        "#,
+    )
+    .unwrap();
+
+    for cancel_at in 1..=20 {
+        let calls = Cell::new(0);
+        let mut progress_callback = |_: &QueryCursorState| {
+            calls.set(calls.get() + 1);
+            if calls.get() >= cancel_at {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        };
+        let mut cursor = QueryCursor::new();
+        let mut captures = cursor.captures_with_options(
+            &query,
+            tree.root_node(),
+            source_code.as_bytes(),
+            QueryCursorOptions::new().progress_callback(&mut progress_callback),
+        );
+        while let Some((m, _)) = captures.next() {
+            // Once the callback has asked to stop, only finished matches may be returned.
+            if calls.get() >= cancel_at && m.pattern_index == 1 {
+                assert_eq!(m.captures().len(), 2, "cancelled at callback {cancel_at}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_query_progress_callback_halts_for_good() {
+    let language = get_language("javascript");
+    let mut parser = Parser::new();
+    parser.set_language(&language).unwrap();
+
+    let source_code = "function foo() {}\n".repeat(1000);
+    let tree = parser.parse(&source_code, None).unwrap();
+    let query = Query::new(&language, "(function_declaration) @function").unwrap();
+
+    let stop = Cell::new(true);
+    let mut progress_callback = |_: &QueryCursorState| {
+        if stop.get() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches_with_options(
+        &query,
+        tree.root_node(),
+        source_code.as_bytes(),
+        QueryCursorOptions::new().progress_callback(&mut progress_callback),
+    );
+    let mut count = 0;
+    while matches.next().is_some() {
+        count += 1;
+    }
+    assert!(count < 1000);
+
+    // Asking the cursor for more after a cancellation does not resume the query.
+    stop.set(false);
+    assert!(matches.next().is_none());
+}
+
+#[test]
+fn test_query_progress_callback_keeps_up_with_in_progress_states() {
+    let language = get_language("javascript");
+    let mut parser = Parser::new();
+    parser.set_language(&language).unwrap();
+
+    let depth = 1000;
+    let source_code = format!("{}{};", "[".repeat(depth), "]".repeat(depth));
+    let tree = parser.parse(&source_code, None).unwrap();
+
+    // No array has a string, so every enclosing array keeps a state in
+    // progress, and the cursor visits all of them at every node it steps over.
+    let query = Query::new(&language, "(array (string) @string)").unwrap();
+
+    let mut calls = 0;
+    let mut progress_callback = |_: &QueryCursorState| {
+        calls += 1;
+        ControlFlow::Continue(())
+    };
+    let mut cursor = QueryCursor::new();
+    let matches = cursor
+        .matches_with_options(
+            &query,
+            tree.root_node(),
+            source_code.as_bytes(),
+            QueryCursorOptions::new().progress_callback(&mut progress_callback),
+        )
+        .count();
+
+    assert_eq!(matches, 0);
+    assert!(calls > depth, "{calls} calls for {depth} nested arrays");
 }
 
 #[test]
@@ -6032,4 +6708,164 @@ export default grammar({
     let source = "foo()\n()";
 
     assert_query_matches(&language, &query, source, &[(0, vec![("tuple", "()")])]);
+}
+
+#[test]
+fn test_query_negated_field_through_hidden_nodes() {
+    let language = get_test_fixture_language("field_lookup_through_hidden_nodes");
+
+    // `spread` is a field of the second list, through the supertype `item`, no
+    // node of the `shadow` is `outer`, since its only name is `inner`, and of the
+    // `maybe`s only the one with a name has an `outer`.
+    let source = indoc! {"
+        [a]
+        [a, ...b]
+        let a = b;
+        shadow a;
+        alias ...a;
+        pair ...a, b;
+        pair ...a, ...b;
+        let a // c
+        = b;
+        multi a a = b;
+        restore a;
+        back a b;
+        maybe none end;
+        maybe a end;
+        sum a + b + c;
+    "};
+    let query = Query::new(
+        &language,
+        r"
+        (list !spread) @list
+        (binding !outer) @binding
+        (shadow !outer) @shadow
+        (aliased !spread) @aliased
+        (alias_pair !spread) @pair
+        (multi !outer) @multi
+        (restored !outer) @restored
+        (back !outer) @back
+        (maybe !outer) @maybe
+        (sum !left) @sum
+        ",
+    )
+    .unwrap();
+
+    assert_query_matches(
+        &language,
+        &query,
+        source,
+        &[
+            (0, vec![("list", "[a]")]),
+            (2, vec![("shadow", "shadow a;")]),
+            (3, vec![("aliased", "alias ...a;")]),
+            (4, vec![("pair", "pair ...a, b;")]),
+            (8, vec![("maybe", "maybe none end;")]),
+        ],
+    );
+}
+
+#[test]
+fn test_query_field_on_hidden_rule_reaches_later_siblings() {
+    let language = get_test_fixture_language("field_on_hidden_rule");
+
+    // `outer` reaches the `=` and `b` through the hidden `_binding`, and `left`
+    // reaches `a`, the first `+`, and `b` through the nested hidden `_sum`s.
+    let source = "let a = b;\nsum a + b + c;\n";
+
+    let query = Query::new(
+        &language,
+        r#"
+        (binding outer: (name) @outer_name)
+        (binding outer: _ @outer_node)
+        (sum left: "+" @left_operator)
+        (sum left: (name) @left_name)
+        "#,
+    )
+    .unwrap();
+
+    assert_query_matches(
+        &language,
+        &query,
+        source,
+        &[
+            (1, vec![("outer_node", "=")]),
+            (0, vec![("outer_name", "b")]),
+            (1, vec![("outer_node", "b")]),
+            (3, vec![("left_name", "a")]),
+            (2, vec![("left_operator", "+")]),
+            (3, vec![("left_name", "b")]),
+        ],
+    );
+
+    // `arg` reaches the `(` through the hidden `_call`, and `a` has an `arg` of
+    // its own.
+    let query = Query::new(&language, "(call arg: (name) @arg_name)").unwrap();
+    assert_query_matches(
+        &language,
+        &query,
+        "call (a);\n",
+        &[(0, vec![("arg_name", "a")])],
+    );
+}
+
+#[test]
+fn test_last_child_anchor_looks_past_hidden_repeat() {
+    let language = get_test_fixture_language("last_child_anchor_past_hidden_repeat");
+
+    let source = "T a.b.c\nL a.b.c\nN a!.b!.c\n";
+
+    let query = Query::new(
+        &language,
+        "
+        (trailing_sep (name) @last .)
+        (leading_sep (name) @last .)
+        (trailing_named (name) @last .)
+        ",
+    )
+    .unwrap();
+
+    assert_query_matches(
+        &language,
+        &query,
+        source,
+        &[
+            (0, vec![("last", "c")]),
+            (1, vec![("last", "c")]),
+            (2, vec![("last", "c")]),
+        ],
+    );
+
+    let query = Query::new(
+        &language,
+        "
+        (trailing_sep . (name) @first)
+        (trailing_sep (name) @a . (name) @b)
+        ",
+    )
+    .unwrap();
+
+    assert_query_matches(
+        &language,
+        &query,
+        source,
+        &[
+            (0, vec![("first", "a")]),
+            (1, vec![("a", "a"), ("b", "b")]),
+            (1, vec![("a", "b"), ("b", "c")]),
+        ],
+    );
+}
+
+#[test]
+fn test_last_child_anchor_looks_past_hidden_node() {
+    allocations::record(|| {
+        let language = get_language("c");
+
+        let query = Query::new(&language, "(translation_unit (_) @last .)").unwrap();
+
+        let source = "enum E { A };\nint x;\nint y;\n";
+
+        assert_query_matches(&language, &query, source, &[(0, vec![("last", "int y;")])]);
+    });
 }

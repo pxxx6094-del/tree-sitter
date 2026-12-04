@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 #[cfg(feature = "load")]
 use std::{
@@ -10,7 +9,6 @@ use std::{
 
 use bitflags::bitflags;
 use node_types::VariableInfo;
-use rules::{Alias, Symbol};
 #[cfg(feature = "load")]
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -28,18 +26,30 @@ mod prepare_grammar;
 mod quickjs;
 mod render;
 mod rules;
+mod strpool;
 mod tables;
 
-pub use build_tables::ParseTableBuilderError;
 use build_tables::build_tables;
-use grammars::{InlinedProductionMap, InputGrammar, LexicalGrammar, SyntaxGrammar};
-pub use node_types::{SuperTypeCycleError, VariableInfoError};
+pub use build_tables::{AmbiguousExtraError, ConflictError, ParseTableBuilderError};
+use grammars::{InlinedProductionMap, LexicalGrammar, SyntaxGrammar};
+pub use node_types::{InvalidSupertypeError, SuperTypeCycleError, VariableInfoError};
 pub use parse_grammar::ParseGrammarError;
 use parse_grammar::parse_grammar;
-pub use prepare_grammar::PrepareGrammarError;
 use prepare_grammar::prepare_grammar;
+pub use prepare_grammar::{
+    ConflictingPrecedenceOrderingError, EmptyStringExtraError, EofEndingExtraError,
+    ExpandRegexError, ExpandRepeatsError, ExpandRuleError, ExpandTokensError,
+    ExpandTokensProcessingError, ExtractTokensError, FlattenGrammarError, InternSymbolsError,
+    NonAsciiByteClassError, NonTerminalWordTokenError, PatternSpan, PrepareGrammarError,
+    ProcessInlinesError, RegexError, RegexErrorKind, SingleSymbolCycleError,
+    UndeclaredPrecedenceError, ValidateExtrasError, ValidatePrecedenceError,
+};
 use render::render_c_code;
 pub use render::{ABI_VERSION_MAX, ABI_VERSION_MIN, RenderError};
+
+use crate::{
+    grammars::InputGrammar, prepare_grammar::PreparedGrammar, rules::AliasMap, strpool::StrPool,
+};
 
 struct JSONOutput {
     #[cfg(feature = "load")]
@@ -47,8 +57,9 @@ struct JSONOutput {
     syntax_grammar: SyntaxGrammar,
     lexical_grammar: LexicalGrammar,
     inlines: InlinedProductionMap,
-    simple_aliases: BTreeMap<Symbol, Alias>,
+    simple_aliases: AliasMap,
     variable_info: Vec<VariableInfo>,
+    str_pool: StrPool,
 }
 
 struct GeneratedParser {
@@ -67,15 +78,17 @@ pub const PARSER_HEADER: &str = include_str!("parser.h.inc");
 
 pub type GenerateResult<T> = Result<T, GenerateError>;
 
-#[derive(Debug, Error, Serialize, Deserialize)]
+#[derive(Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
 pub enum GenerateError {
     #[error("Error with specified path -- {0}")]
-    GrammarPath(String),
+    GrammarPath(IoError),
     #[error(transparent)]
     IO(IoError),
     #[cfg(feature = "load")]
     #[error(transparent)]
     LoadGrammarFile(#[from] LoadGrammarError),
+    #[error("Grammar file `{0}` not found")]
+    GrammarFileNotFound(PathBuf),
     #[error(transparent)]
     ParseGrammar(#[from] ParseGrammarError),
     #[error(transparent)]
@@ -98,6 +111,16 @@ pub struct IoError {
     pub error: std::io::Error,
     pub path: Option<PathBuf>,
 }
+
+impl PartialEq for IoError {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.error.kind() == other.error.kind()
+            && self.error.raw_os_error() == other.error.raw_os_error()
+    }
+}
+
+impl Eq for IoError {}
 
 #[cfg(feature = "load")]
 impl IoError {
@@ -155,7 +178,7 @@ impl<'de> Deserialize<'de> for IoError {
 pub type LoadGrammarFileResult<T> = Result<T, LoadGrammarError>;
 
 #[cfg(feature = "load")]
-#[derive(Debug, Error, Serialize, Deserialize)]
+#[derive(Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
 pub enum LoadGrammarError {
     #[error("Path to a grammar file with `.js` or `.json` extension is required")]
     InvalidPath,
@@ -168,12 +191,12 @@ pub enum LoadGrammarError {
 }
 
 #[cfg(feature = "load")]
-#[derive(Debug, Error, Serialize, Deserialize)]
+#[derive(Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ParseVersionError {
     #[error("{0}")]
-    Version(String),
+    Version(Box<str>),
     #[error("{0}")]
-    JSON(String),
+    JSON(Box<str>),
     #[error(transparent)]
     IO(IoError),
 }
@@ -182,56 +205,56 @@ pub enum ParseVersionError {
 pub type JSResult<T> = Result<T, JSError>;
 
 #[cfg(feature = "load")]
-#[derive(Debug, Error, Serialize, Deserialize)]
+#[derive(Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
 pub enum JSError {
     #[error("Failed to run `{runtime}` -- {error}")]
-    JSRuntimeSpawn { runtime: String, error: String },
+    JSRuntimeSpawn { runtime: Box<str>, error: Box<str> },
     #[error("Got invalid UTF8 from `{runtime}` -- {error}")]
-    JSRuntimeUtf8 { runtime: String, error: String },
+    JSRuntimeUtf8 { runtime: Box<str>, error: Box<str> },
     #[error("`{runtime}` process exited with status {code}")]
-    JSRuntimeExit { runtime: String, code: i32 },
+    JSRuntimeExit { runtime: Box<str>, code: i32 },
     #[error("Failed to open stdin for `{runtime}`")]
-    JSRuntimeStdin { runtime: String },
+    JSRuntimeStdin { runtime: Box<str> },
     #[error("Failed to write {item} to `{runtime}`'s stdin -- {error}")]
     JSRuntimeWrite {
-        runtime: String,
-        item: String,
-        error: String,
+        runtime: Box<str>,
+        item: Box<str>,
+        error: Box<str>,
     },
     #[error("Failed to read output from `{runtime}` -- {error}")]
-    JSRuntimeRead { runtime: String, error: String },
+    JSRuntimeRead { runtime: Box<str>, error: Box<str> },
     #[error(transparent)]
     IO(IoError),
     #[cfg(feature = "qjs-rt")]
     #[error("Failed to get relative path")]
     RelativePath,
     #[error("Could not parse this package's version as semver -- {0}")]
-    Semver(String),
+    Semver(Box<str>),
     #[error("Failed to serialize grammar JSON -- {0}")]
-    Serialzation(String),
+    Serialization(Box<str>),
     #[cfg(feature = "qjs-rt")]
     #[error("QuickJS error: {0}")]
-    QuickJS(String),
+    QuickJS(Box<str>),
 }
 
 #[cfg(feature = "load")]
 impl From<serde_json::Error> for JSError {
     fn from(value: serde_json::Error) -> Self {
-        Self::Serialzation(value.to_string())
+        Self::Serialization(value.to_string().into())
     }
 }
 
 #[cfg(feature = "load")]
 impl From<semver::Error> for JSError {
     fn from(value: semver::Error) -> Self {
-        Self::Semver(value.to_string())
+        Self::Semver(value.to_string().into())
     }
 }
 
 #[cfg(feature = "qjs-rt")]
 impl From<rquickjs::Error> for JSError {
     fn from(value: rquickjs::Error) -> Self {
-        Self::QuickJS(value.to_string())
+        Self::QuickJS(value.to_string().into())
     }
 }
 
@@ -245,6 +268,101 @@ bitflags! {
 impl Default for OptLevel {
     fn default() -> Self {
         Self::MergeStates
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Diagnostic {
+    UnnecessaryConflicts(Box<[Box<[Box<str>]>]>),
+    UnaryChoice { name: Option<Box<str>> },
+    UnarySeq { name: Option<Box<str>> },
+    UnsupportedRegexFlag { flag: char, pattern: Box<str> },
+    SupertypeInlined { name: Box<str> },
+    // TODO: Remove during the 0.29 release cycle, when the null character stops matching the end
+    // of input.
+    NullCharacter(NullCharacterSource, Option<NullCharacterLocation>),
+}
+
+/// The string or pattern in a [`Diagnostic::NullCharacter`], as written in the grammar.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum NullCharacterSource {
+    String(Box<str>),
+    Pattern(Box<str>),
+}
+
+/// Where the string or pattern in a [`Diagnostic::NullCharacter`] is, if it isn't a token on its
+/// own.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum NullCharacterLocation {
+    Rule(Box<str>),
+    Extras,
+}
+
+impl std::fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnnecessaryConflicts(conflicts) => {
+                writeln!(f, "unnecessary conflicts:")?;
+                for (i, conflict) in conflicts.iter().enumerate() {
+                    write!(f, "  ")?;
+                    for (j, symbol) in conflict.iter().enumerate() {
+                        write!(f, "`{symbol}`")?;
+                        if j < conflict.len() - 1 {
+                            write!(f, ", ")?;
+                        }
+                    }
+                    if i < conflicts.len() - 1 {
+                        writeln!(f)?;
+                    }
+                }
+            }
+            Self::UnaryChoice { name } => {
+                write!(
+                    f,
+                    "rule {} contains a `choice` rule with a single element. this is unnecessary.",
+                    name.as_deref().unwrap_or("<ANONYMOUS>")
+                )?;
+            }
+            Self::UnarySeq { name } => {
+                write!(
+                    f,
+                    "rule {} contains a `seq` rule with a single element. this is unnecessary.",
+                    name.as_deref().unwrap_or("<ANONYMOUS>")
+                )?;
+            }
+            Self::UnsupportedRegexFlag { flag, pattern } => {
+                write!(f, "unsupported regex flag `{flag}` in pattern `{pattern}`")?;
+            }
+            Self::SupertypeInlined { name } => {
+                write!(
+                    f,
+                    "rule `{name}` is both a supertype and inlined. the supertype is ignored."
+                )?;
+            }
+            Self::NullCharacter(source, location) => {
+                let verb = match source {
+                    NullCharacterSource::String(string) => {
+                        write!(f, "the string `'{string}'`")?;
+                        "contains"
+                    }
+                    NullCharacterSource::Pattern(pattern) => {
+                        write!(f, "the pattern `/{pattern}/`")?;
+                        "matches"
+                    }
+                };
+                match location {
+                    Some(NullCharacterLocation::Rule(name)) => write!(f, " in rule `{name}`")?,
+                    Some(NullCharacterLocation::Extras) => write!(f, " in `extras`")?,
+                    None => {}
+                }
+                write!(
+                    f,
+                    " {verb} the null character `\\0`, which can also match the end of input. In 0.29 \
+                     it will only match a null byte.\nTo match end of input, use the `eof()` builtin."
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -262,6 +380,7 @@ pub fn generate_parser_in_directory<T, U, V>(
     js_runtime: Option<&str>,
     generate_parser: bool,
     optimizations: OptLevel,
+    diagnostics: &mut Vec<Diagnostic>,
 ) -> GenerateResult<()>
 where
     T: Into<PathBuf>,
@@ -275,8 +394,13 @@ where
         let path_buf: PathBuf = path.into();
         if !path_buf
             .try_exists()
-            .map_err(|e| GenerateError::GrammarPath(e.to_string()))?
+            .map_err(|e| GenerateError::GrammarPath(IoError::new(e, Some(&path_buf))))?
         {
+            // A nonexistent path with an extension (i.e. tree-sitter-foo/grammar.json)
+            // is a missing input file, not a directory to create.
+            if path_buf.extension().is_some() {
+                return Err(GenerateError::GrammarFileNotFound(path_buf));
+            }
             fs::create_dir_all(&path_buf)
                 .map_err(|e| GenerateError::IO(IoError::new(e, Some(path_buf.as_path()))))?;
             repo_path = path_buf;
@@ -316,10 +440,11 @@ where
     }
 
     // If our job is only to generate `grammar.json` and not `parser.c`, stop here.
-    let input_grammar = parse_grammar(&grammar_json)?;
+    let input_grammar = parse_grammar(&grammar_json, diagnostics)?;
 
     if !generate_parser {
-        let node_types_json = generate_node_types_from_grammar(&input_grammar)?.node_types_json;
+        let node_types_json =
+            generate_node_types_from_grammar(input_grammar, diagnostics)?.node_types_json;
         write_file(&src_path.join("node-types.json"), node_types_json)?;
         return Ok(());
     }
@@ -331,11 +456,12 @@ where
         c_code,
         node_types_json,
     } = generate_parser_for_grammar_with_opts(
-        &input_grammar,
+        input_grammar,
         abi_version,
         semantic_version.map(|v| (v.major as u8, v.minor as u8, v.patch as u8)),
         report_symbol_name,
         optimizations,
+        diagnostics,
     )?;
 
     write_file(&src_path.join("parser.c"), c_code)?;
@@ -352,75 +478,106 @@ where
 pub fn generate_parser_for_grammar(
     grammar_json: &str,
     semantic_version: Option<(u8, u8, u8)>,
+    optimizations: OptLevel,
+    diagnostics: &mut Vec<Diagnostic>,
 ) -> GenerateResult<(String, String)> {
-    let input_grammar = parse_grammar(grammar_json)?;
+    let input_grammar = parse_grammar(grammar_json, diagnostics)?;
+    let name = input_grammar.pool.resolve(input_grammar.name).to_string();
     let parser = generate_parser_for_grammar_with_opts(
-        &input_grammar,
+        input_grammar,
         LANGUAGE_VERSION,
         semantic_version,
         None,
-        OptLevel::default(),
+        optimizations,
+        diagnostics,
     )?;
-    Ok((input_grammar.name, parser.c_code))
+    Ok((name, parser.c_code))
 }
 
-fn generate_node_types_from_grammar(input_grammar: &InputGrammar) -> GenerateResult<JSONOutput> {
-    let (syntax_grammar, lexical_grammar, inlines, simple_aliases) =
-        prepare_grammar(input_grammar)?;
-    let variable_info =
-        node_types::get_variable_info(&syntax_grammar, &lexical_grammar, &simple_aliases)?;
+fn generate_node_types_from_grammar(
+    input_grammar: InputGrammar,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> GenerateResult<JSONOutput> {
+    let PreparedGrammar {
+        syntax_grammar,
+        lexical_grammar,
+        inlines,
+        default_aliases,
+        str_pool,
+    } = prepare_grammar(input_grammar, diagnostics)?;
+    let variable_info = node_types::get_variable_info(
+        &syntax_grammar,
+        &lexical_grammar,
+        &default_aliases,
+        &inlines,
+        &str_pool,
+    )?;
 
     #[cfg(feature = "load")]
     let node_types_json = node_types::generate_node_types_json(
         &syntax_grammar,
         &lexical_grammar,
-        &simple_aliases,
+        &default_aliases,
         &variable_info,
+        &inlines,
+        &str_pool,
     )?;
     Ok(JSONOutput {
         #[cfg(feature = "load")]
-        node_types_json: serde_json::to_string_pretty(&node_types_json).unwrap(),
+        node_types_json,
         syntax_grammar,
         lexical_grammar,
         inlines,
-        simple_aliases,
+        simple_aliases: default_aliases,
         variable_info,
+        str_pool,
     })
 }
 
 fn generate_parser_for_grammar_with_opts(
-    input_grammar: &InputGrammar,
+    input_grammar: InputGrammar,
     abi_version: usize,
     semantic_version: Option<(u8, u8, u8)>,
     report_symbol_name: Option<&str>,
     optimizations: OptLevel,
+    diagnostics: &mut Vec<Diagnostic>,
 ) -> GenerateResult<GeneratedParser> {
+    let grammar_name = input_grammar.name;
     let JSONOutput {
         syntax_grammar,
         lexical_grammar,
-        inlines,
+        mut inlines,
         simple_aliases,
         variable_info,
         #[cfg(feature = "load")]
         node_types_json,
-    } = generate_node_types_from_grammar(input_grammar)?;
-    let supertype_symbol_map =
-        node_types::get_supertype_symbol_map(&syntax_grammar, &simple_aliases, &variable_info);
+        str_pool,
+    } = generate_node_types_from_grammar(input_grammar, diagnostics)?;
+    let supertype_symbol_map = node_types::get_supertype_symbol_map(
+        &syntax_grammar,
+        &simple_aliases,
+        &variable_info,
+        &inlines,
+    );
+    inlines.discard_fully_inlined();
     let tables = build_tables(
         &syntax_grammar,
         &lexical_grammar,
         &simple_aliases,
         &variable_info,
         &inlines,
+        &str_pool,
         report_symbol_name,
         optimizations,
+        diagnostics,
     )?;
     let c_code = render_c_code(
-        &input_grammar.name,
+        grammar_name,
         tables,
         syntax_grammar,
         lexical_grammar,
         simple_aliases,
+        str_pool,
         abi_version,
         semantic_version,
         supertype_symbol_map,
@@ -459,17 +616,22 @@ fn read_grammar_version(repo_path: &Path) -> Result<Option<Version>, ParseVersio
                 let contents = fs::read_to_string(path.as_path())
                     .map_err(|e| ParseVersionError::IO(IoError::new(e, Some(path.as_path()))))?;
                 serde_json::from_str::<TreeSitterJson>(&contents).map_err(|e| {
-                    ParseVersionError::JSON(format!("Failed to parse `{}` -- {e}", path.display()))
+                    ParseVersionError::JSON(
+                        format!("Failed to parse `{}` -- {e}", path.display()).into(),
+                    )
                 })
             })
             .transpose()?;
         if let Some(json) = json {
             return Version::parse(&json.metadata.version)
                 .map_err(|e| {
-                    ParseVersionError::Version(format!(
-                        "Failed to parse `{}` version as semver -- {e}",
-                        path.display()
-                    ))
+                    ParseVersionError::Version(
+                        format!(
+                            "Failed to parse `{}` version as semver -- {e}",
+                            path.display()
+                        )
+                        .into(),
+                    )
                 })
                 .map(Some);
         }
@@ -534,15 +696,15 @@ fn load_js_grammar_file(grammar_path: &Path, js_runtime: Option<&str>) -> JSResu
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| JSError::JSRuntimeSpawn {
-            runtime: js_runtime.to_string(),
-            error: e.to_string(),
+            runtime: js_runtime.to_string().into(),
+            error: e.to_string().into(),
         })?;
 
     let mut js_stdin = js_process
         .stdin
         .take()
         .ok_or_else(|| JSError::JSRuntimeStdin {
-            runtime: js_runtime.to_string(),
+            runtime: js_runtime.to_string().into(),
         })?;
 
     let cli_version = Version::parse(env!("CARGO_PKG_VERSION"))?;
@@ -554,30 +716,30 @@ fn load_js_grammar_file(grammar_path: &Path, js_runtime: Option<&str>) -> JSResu
         cli_version.major, cli_version.minor, cli_version.patch,
     )
     .map_err(|e| JSError::JSRuntimeWrite {
-        runtime: js_runtime.to_string(),
-        item: "tree-sitter version".to_string(),
-        error: e.to_string(),
+        runtime: js_runtime.to_string().into(),
+        item: "tree-sitter version".to_string().into(),
+        error: e.to_string().into(),
     })?;
     js_stdin
         .write(include_bytes!("./dsl.js"))
         .map_err(|e| JSError::JSRuntimeWrite {
-            runtime: js_runtime.to_string(),
-            item: "grammar dsl".to_string(),
-            error: e.to_string(),
+            runtime: js_runtime.to_string().into(),
+            item: "grammar dsl".to_string().into(),
+            error: e.to_string().into(),
         })?;
     drop(js_stdin);
 
     let output = js_process
         .wait_with_output()
         .map_err(|e| JSError::JSRuntimeRead {
-            runtime: js_runtime.to_string(),
-            error: e.to_string(),
+            runtime: js_runtime.to_string().into(),
+            error: e.to_string().into(),
         })?;
     match output.status.code() {
         Some(0) => {
             let stdout = String::from_utf8(output.stdout).map_err(|e| JSError::JSRuntimeUtf8 {
-                runtime: js_runtime.to_string(),
-                error: e.to_string(),
+                runtime: js_runtime.to_string().into(),
+                error: e.to_string().into(),
             })?;
 
             let mut grammar_json = &stdout[..];
@@ -604,11 +766,11 @@ fn load_js_grammar_file(grammar_path: &Path, js_runtime: Option<&str>) -> JSResu
             >(grammar_json)?)?)
         }
         Some(code) => Err(JSError::JSRuntimeExit {
-            runtime: js_runtime.to_string(),
+            runtime: js_runtime.to_string().into(),
             code,
         }),
         None => Err(JSError::JSRuntimeExit {
-            runtime: js_runtime.to_string(),
+            runtime: js_runtime.to_string().into(),
             code: -1,
         }),
     }
@@ -643,5 +805,42 @@ mod tests {
             parser_h == PARSER_HEADER,
             "parser.h.inc is out of sync with lib/src/parser.h. Run: cp lib/src/parser.h crates/generate/src/parser.h.inc"
         );
+    }
+
+    #[test]
+    fn test_external_word_token_outside_terminal_range() {
+        let grammar_json = r#"{
+            "name": "external_word_token_out_of_bounds",
+            "word": "ext_word",
+            "rules": {
+                "program": {"type": "REPEAT", "content": {"type": "SYMBOL", "name": "item"}},
+                "item": {"type": "CHOICE", "members": [
+                    {"type": "SEQ", "members": [
+                        {"type": "STRING", "value": "{"},
+                        {"type": "SYMBOL", "name": "ext_word"},
+                        {"type": "SYMBOL", "name": "ext_a"}
+                    ]},
+                    {"type": "SEQ", "members": [
+                        {"type": "STRING", "value": "let"},
+                        {"type": "SYMBOL", "name": "ext_word"},
+                        {"type": "SYMBOL", "name": "ext_b"}
+                    ]}
+                ]}
+            },
+            "externals": [
+                {"type": "SYMBOL", "name": "ext_a"},
+                {"type": "SYMBOL", "name": "ext_b"},
+                {"type": "SYMBOL", "name": "ext_word"}
+            ]
+        }"#;
+
+        // An external word token must not index the internal terminal table.
+        super::generate_parser_for_grammar(
+            grammar_json,
+            None,
+            super::OptLevel::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
     }
 }

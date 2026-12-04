@@ -77,8 +77,8 @@ Tree-sitter's syntax highlighting system is based on *tree queries*, which are a
 Tree-sitter's syntax trees. See [this section][pattern matching] of the documentation for more information about tree queries.
 
 Syntax highlighting is controlled by *three* different types of query files that are usually included in the `queries` folder.
-The default names for the query files use the `.scm` file. We chose this extension because it is commonly used for files written
-in [Scheme][scheme], a popular dialect of Lisp, and these query files use a Lisp-like syntax.
+The default names for the query files use the `.scm` extension. We chose this extension because it is commonly used for
+files written in [Scheme][scheme], a popular dialect of Lisp, and these query files use a Lisp-like syntax.
 
 ### Highlights
 
@@ -123,7 +123,7 @@ Suppose we wanted to render this code with the following colors:
 - keywords `func` and `return` in purple
 - function `increment` in blue
 - type `int` in green
-- number `5` in brown
+- number `1` in brown
 
 We can assign each of these categories a *highlight name* using a query like this:
 
@@ -154,13 +154,14 @@ Then, in our config file, we could map each of these highlight names to a color:
 
 Running `tree-sitter highlight` on this Go file would produce output like this:
 
-```admonish example collapsible=true, title='Output'
+<details>
+<summary>Output</summary>
 <pre class='highlight'>
 <span style='color: purple;'>func</span> <span style='color: #005fd7;'>increment</span>(<span>a</span> <span style='color: green;'>int</span>) <span style='color: green;'>int</span> {
     <span style='color: purple;'>return</span> <span>a</span> <span style='font-weight: bold;color: #4e4e4e;'>+</span> <span style='font-weight: bold;color: #875f00;'>1</span>
 }
 </pre>
-```
+</details>
 
 ### Local Variables
 
@@ -297,7 +298,8 @@ and blocks create local *scopes*, parameters and assignments create *definitions
 
 Running `tree-sitter highlight` on this ruby file would produce output like this:
 
-```admonish example collapsible=true, title='Output'
+<details>
+<summary>Output</summary>
 <pre class='highlight'>
 <span style='color: purple;'>def</span> <span style='color: #005fd7;'>process_list</span><span style='color: #4e4e4e;'>(</span><span style='text-decoration: underline;'>list</span><span style='color: #4e4e4e;'>)</span>
   <span>context</span> <span style='font-weight: bold;color: #4e4e4e;'>=</span> <span style='color: #005fd7;'>current_context</span>
@@ -305,11 +307,11 @@ Running `tree-sitter highlight` on this ruby file would produce output like this
     <span style='color: #005fd7;'>process_item</span>(<span style='text-decoration: underline;'>item</span><span style='color: #4e4e4e;'>,</span> <span>context</span><span style='color: #4e4e4e;'>)</span>
   <span style='color: purple;'>end</span>
 <span style='color: purple;'>end</span>
-
+<span></span>
 <span>item</span> <span style='font-weight: bold;color: #4e4e4e;'>=</span> <span style='font-weight: bold;color: #875f00;'>5</span>
 <span>list</span> <span style='font-weight: bold;color: #4e4e4e;'>=</span> [<span>item</span><span style='color: #4e4e4e;'>]</span>
 </pre>
-```
+</details>
 
 ### Language Injection
 
@@ -317,7 +319,7 @@ Some source files contain code written in multiple different languages. Examples
 
 - HTML files, which can contain JavaScript inside `<script>` tags and CSS inside `<style>` tags
 - [ERB][erb] files, which contain Ruby inside `<% %>` tags, and HTML outside those tags
-- PHP files, which can contain HTML between the `<php` tags
+- PHP files, which can contain HTML outside `<?php ?>` blocks
 - JavaScript files, which contain regular expression syntax within regex literals
 - Ruby, which can contain snippets of code inside heredoc literals, where the heredoc delimiter often indicates the language
 
@@ -417,19 +419,19 @@ var abc = function(d) {
 };
 ```
 
-```admonish cite title='From the Sublime text docs'
-The two types of tests are:
+> **From the Sublime Text docs**
+>
+> The two types of tests are:
+>
+> **Caret**: ^ this will test the following selector against the scope on the most recent non-test line. It will test it
+> at the same column the ^ is in. Consecutive ^s will test each column against the selector.
+>
+> **Arrow**: <- this will test the following selector against the scope on the most recent non-test line. It will test it
+> at the same column as the comment character is in.
 
-**Caret**: ^ this will test the following selector against the scope on the most recent non-test line. It will test it
-at the same column the ^ is in. Consecutive ^s will test each column against the selector.
-
-**Arrow**: <- this will test the following selector against the scope on the most recent non-test line. It will test it
-at the same column as the comment character is in.
-```
-```admonish note
-An exclamation mark (`!`) can be used to negate a selector. For example, `!keyword` will match any scope that is
-not the `keyword` class.
-```
+> [!NOTE]
+> An exclamation mark (`!`) can be used to negate a selector. For example, `!keyword` will match any scope that is
+> not the `keyword` class.
 
 [erb]: https://en.wikipedia.org/wiki/ERuby
 [highlight crate]: https://github.com/tree-sitter/tree-sitter/tree/master/crates/highlight

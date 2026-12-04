@@ -4,6 +4,7 @@
 #include <string.h>
 #include <stdio.h>
 #include "./alloc.h"
+#include "./attributes.h"
 #include "./array.h"
 #include "./atomic.h"
 #include "./subtree.h"
@@ -24,7 +25,7 @@ typedef struct {
 
 // ExternalScannerState
 
-void ts_external_scanner_state_init(ExternalScannerState *self, const char *data, unsigned length) {
+void ts_external_scanner_state_init(ExternalScannerState *self, const char *data, uint32_t length) {
   self->length = length;
   if (length > sizeof(self->short_data)) {
     self->long_data = ts_malloc(length);
@@ -57,7 +58,7 @@ const char *ts_external_scanner_state_data(const ExternalScannerState *self) {
   }
 }
 
-bool ts_external_scanner_state_eq(const ExternalScannerState *self, const char *buffer, unsigned length) {
+bool ts_external_scanner_state_eq(const ExternalScannerState *self, const char *buffer, uint32_t length) {
   return
     self->length == length &&
     memcmp(ts_external_scanner_state_data(self), buffer, length) == 0;
@@ -109,7 +110,7 @@ void ts_subtree_array_remove_trailing_extras(
 
 void ts_subtree_array_reverse(SubtreeArray *self) {
   for (uint32_t i = 0, limit = self->size / 2; i < limit; i++) {
-    size_t reverse_index = self->size - 1 - i;
+    uint32_t reverse_index = self->size - 1 - i;
     Subtree swap = *array_get(self, i);
     *array_get(self, i) = *array_get(self, reverse_index);
     *array_get(self, reverse_index) = swap;
@@ -126,7 +127,7 @@ SubtreePool ts_subtree_pool_new(uint32_t capacity) {
 
 void ts_subtree_pool_delete(SubtreePool *self) {
   if (self->free_trees.contents) {
-    for (unsigned i = 0; i < self->free_trees.size; i++) {
+    for (uint32_t i = 0; i < self->free_trees.size; i++) {
       ts_free(array_get(&self->free_trees, i)->ptr);
     }
     array_delete(&self->free_trees);
@@ -167,7 +168,7 @@ Subtree ts_subtree_new_leaf(
   SubtreePool *pool, TSSymbol symbol, Length padding, Length size,
   uint32_t lookahead_bytes, TSStateId parse_state,
   bool has_external_tokens, bool depends_on_column,
-  bool is_keyword, const TSLanguage *language
+  bool is_keyword, bool is_missing, const TSLanguage *language
 ) {
   TSSymbolMetadata metadata = ts_language_symbol_metadata(language, symbol);
   bool extra = symbol == ts_builtin_sym_end;
@@ -175,6 +176,8 @@ Subtree ts_subtree_new_leaf(
   bool is_inline = (
     symbol <= UINT8_MAX &&
     !has_external_tokens &&
+    // A missing token is fragile, and inline subtrees can't be.
+    !is_missing &&
     ts_subtree_can_inline(padding, size, lookahead_bytes)
   );
 
@@ -193,6 +196,7 @@ Subtree ts_subtree_new_leaf(
       .has_changes = false,
       .is_missing = false,
       .is_keyword = is_keyword,
+      .depends_on_column = depends_on_column,
       .is_inline = true,
     }};
   } else {
@@ -209,13 +213,13 @@ Subtree ts_subtree_new_leaf(
       .visible = metadata.visible,
       .named = metadata.named,
       .extra = extra,
-      .fragile_left = false,
-      .fragile_right = false,
+      .fragile_left = is_missing,
+      .fragile_right = is_missing,
       .has_changes = false,
       .has_external_tokens = has_external_tokens,
       .has_external_scanner_state_change = false,
       .depends_on_column = depends_on_column,
-      .is_missing = false,
+      .is_missing = is_missing,
       .is_keyword = is_keyword,
       {{.first_leaf = {.symbol = 0, .parse_state = 0}}}
     };
@@ -247,7 +251,7 @@ Subtree ts_subtree_new_error(
 ) {
   Subtree result = ts_subtree_new_leaf(
     pool, ts_builtin_sym_error, padding, size, bytes_scanned,
-    parse_state, false, false, false, language
+    parse_state, false, false, false, false, language
   );
   SubtreeHeapData *data = (SubtreeHeapData *)result.ptr;
   data->fragile_left = true;
@@ -291,15 +295,15 @@ MutableSubtree ts_subtree_make_mut(SubtreePool *pool, Subtree self) {
 
 void ts_subtree_compress(
   MutableSubtree self,
-  unsigned count,
+  uint32_t count,
   const TSLanguage *language,
   MutableSubtreeArray *stack
 ) {
-  unsigned initial_stack_size = stack->size;
+  uint32_t initial_stack_size = stack->size;
 
   MutableSubtree tree = self;
   TSSymbol symbol = tree.ptr->symbol;
-  for (unsigned i = 0; i < count; i++) {
+  for (uint32_t i = 0; i < count; i++) {
     if (tree.ptr->ref_count > 1 || tree.ptr->child_count < 2) break;
 
     MutableSubtree child = ts_subtree_to_mut_unsafe(ts_subtree_children(tree)[0]);
@@ -315,7 +319,13 @@ void ts_subtree_compress(
       grandchild.data.is_inline ||
       grandchild.ptr->child_count < 2 ||
       grandchild.ptr->ref_count > 1 ||
-      grandchild.ptr->symbol != symbol
+      grandchild.ptr->symbol != symbol ||
+      // Don't split a node holding a repetition's content (e.g. `seq($.a, $.b)`). Content never
+      // starts with the repetition, and error repeats have no content.
+      (
+        symbol != ts_builtin_sym_error_repeat &&
+        ts_subtree_symbol(ts_subtree_children(grandchild)[0]) != symbol
+      )
     ) break;
 
     ts_subtree_children(tree)[0] = ts_subtree_from_mut(grandchild);
@@ -330,9 +340,28 @@ void ts_subtree_compress(
     MutableSubtree child = ts_subtree_to_mut_unsafe(ts_subtree_children(tree)[0]);
     MutableSubtree grandchild = ts_subtree_to_mut_unsafe(ts_subtree_children(child)[child.ptr->child_count - 1]);
     ts_subtree_summarize_children(grandchild, language);
+    // `grandchild` now starts at its new first child, so its parse state is the state before that
+    // child, unless it has none. A node's parse state is the state before it. A leaf's is the state
+    // it was lexed in, which can come from another parse when the leaf was reused, so then
+    // `grandchild` gets none, and is not reused.
+    if (grandchild.ptr->parse_state != TS_TREE_STATE_NONE) {
+      Subtree first_child = ts_subtree_children(grandchild)[0];
+      grandchild.ptr->parse_state = ts_subtree_child_count(first_child) > 0
+        ? ts_subtree_parse_state(first_child)
+        : TS_TREE_STATE_NONE;
+    }
     ts_subtree_summarize_children(child, language);
     ts_subtree_summarize_children(tree, language);
   }
+}
+
+// The part of an error node's cost that penalizes the extent it spans, as
+// opposed to the cost of its contents.
+static inline uint32_t ts_subtree__error_extent_cost(Length size) {
+  return
+    ERROR_COST_PER_RECOVERY +
+    ERROR_COST_PER_SKIPPED_CHAR * size.bytes +
+    ERROR_COST_PER_SKIPPED_LINE * size.extent.row;
 }
 
 // Assign all of the node's properties that depend on its children.
@@ -361,7 +390,7 @@ void ts_subtree_summarize_children(
     Subtree child = children[i];
 
     if (
-      self.ptr->size.extent.row == 0 &&
+      (i == 0 || self.ptr->size.extent.row == 0) &&
       ts_subtree_depends_on_column(child)
     ) {
       self.ptr->depends_on_column = true;
@@ -386,20 +415,25 @@ void ts_subtree_summarize_children(
       lookahead_end_byte = child_lookahead_end_byte;
     }
 
-    if (ts_subtree_symbol(child) != ts_builtin_sym_error_repeat) {
-      self.ptr->error_cost += ts_subtree_error_cost(child);
-    }
-
     uint32_t grandchild_count = ts_subtree_child_count(child);
-    if (
-      self.ptr->symbol == ts_builtin_sym_error ||
-      self.ptr->symbol == ts_builtin_sym_error_repeat
-    ) {
-      if (!ts_subtree_extra(child) && !(ts_subtree_is_error(child) && grandchild_count == 0)) {
-        if (ts_subtree_visible(child)) {
-          self.ptr->error_cost += ERROR_COST_PER_SKIPPED_TREE;
-        } else if (grandchild_count > 0) {
-          self.ptr->error_cost += ERROR_COST_PER_SKIPPED_TREE * child.ptr->visible_child_count;
+    if (ts_subtree_symbol(child) == ts_builtin_sym_error_repeat) {
+      // Refund an `_ERROR` child's extent penalty, which this node re-charges
+      // as part of its own extent below, so that the grouping is cost-neutral.
+      uint32_t extent_cost = ts_subtree__error_extent_cost(ts_subtree_size(child));
+      ts_assert(ts_subtree_error_cost(child) >= extent_cost);
+      self.ptr->error_cost += ts_subtree_error_cost(child) - extent_cost;
+    } else {
+      self.ptr->error_cost += ts_subtree_error_cost(child);
+      if (
+        self.ptr->symbol == ts_builtin_sym_error ||
+        self.ptr->symbol == ts_builtin_sym_error_repeat
+      ) {
+        if (!ts_subtree_extra(child)) {
+          if (ts_subtree_visible(child)) {
+            self.ptr->error_cost += ERROR_COST_PER_SKIPPED_TREE;
+          } else if (grandchild_count > 0) {
+            self.ptr->error_cost += ERROR_COST_PER_SKIPPED_TREE * child.ptr->visible_child_count;
+          }
         }
       }
     }
@@ -443,10 +477,7 @@ void ts_subtree_summarize_children(
     self.ptr->symbol == ts_builtin_sym_error ||
     self.ptr->symbol == ts_builtin_sym_error_repeat
   ) {
-    self.ptr->error_cost +=
-      ERROR_COST_PER_RECOVERY +
-      ERROR_COST_PER_SKIPPED_CHAR * self.ptr->size.bytes +
-      ERROR_COST_PER_SKIPPED_LINE * self.ptr->size.extent.row;
+    self.ptr->error_cost += ts_subtree__error_extent_cost(self.ptr->size);
   }
 
   if (self.ptr->child_count > 0) {
@@ -480,7 +511,7 @@ void ts_subtree_summarize_children(
 MutableSubtree ts_subtree_new_node(
   TSSymbol symbol,
   SubtreeArray *children,
-  unsigned production_id,
+  uint16_t production_id,
   const TSLanguage *language
 ) {
   TSSymbolMetadata metadata = ts_language_symbol_metadata(language, symbol);
@@ -539,20 +570,15 @@ Subtree ts_subtree_new_error_node(
 Subtree ts_subtree_new_missing_leaf(
   SubtreePool *pool,
   TSSymbol symbol,
+  TSStateId state,
   Length padding,
   uint32_t lookahead_bytes,
   const TSLanguage *language
 ) {
-  Subtree result = ts_subtree_new_leaf(
+  return ts_subtree_new_leaf(
     pool, symbol, padding, length_zero(), lookahead_bytes,
-    0, false, false, false, language
+    state, false, false, false,  true, language
   );
-  if (result.data.is_inline) {
-    result.data.is_missing = true;
-  } else {
-    ((SubtreeHeapData *)result.ptr)->is_missing = true;
-  }
-  return result;
 }
 
 void ts_subtree_retain(Subtree self) {
@@ -593,33 +619,84 @@ void ts_subtree_release(SubtreePool *pool, Subtree self) {
   }
 }
 
-int ts_subtree_compare(Subtree left, Subtree right, SubtreePool *pool) {
+// Whether `tree` is a node of a repetition: a hidden auxiliary rule, whose nodes
+// `ts_subtree_compress` regroups.
+static inline bool ts_subtree__is_repetition(Subtree tree) {
+  return ts_subtree_child_count(tree) > 0 && !ts_subtree_visible(tree) && !ts_subtree_named(tree);
+}
+
+// Appends the items of the repetition `tree` to `items`: its children, with each child of the same
+// symbol replaced by its own items. These do not depend on how `ts_subtree_compress` grouped the
+// repetition, so a reused, rebalanced node compares like a newly built one.
+static TS_COLD void ts_subtree__append_repetition_items(
+  Subtree tree,
+  SubtreeArray *items,
+  SubtreeArray *stack
+) {
+  TSSymbol symbol = ts_subtree_symbol(tree);
+  array_clear(stack);
+  array_push(stack, tree);
+  while (stack->size > 0) {
+    Subtree node = array_pop(stack);
+    if (ts_subtree_symbol(node) == symbol && ts_subtree_child_count(node) > 0) {
+      for (uint32_t i = ts_subtree_child_count(node); i > 0; i--) {
+        array_push(stack, ts_subtree_children(node)[i - 1]);
+      }
+    } else {
+      array_push(items, node);
+    }
+  }
+}
+
+int32_t ts_subtree_compare(Subtree left, Subtree right, SubtreePool *pool) {
+  SubtreeArray left_items = array_new(), right_items = array_new(), stack = array_new();
   array_push(&pool->tree_stack, ts_subtree_to_mut_unsafe(left));
   array_push(&pool->tree_stack, ts_subtree_to_mut_unsafe(right));
 
-  while (pool->tree_stack.size > 0) {
+  int32_t result = 0;
+  while (result == 0 && pool->tree_stack.size > 0) {
     right = ts_subtree_from_mut(array_pop(&pool->tree_stack));
     left = ts_subtree_from_mut(array_pop(&pool->tree_stack));
+    if (left.ptr == right.ptr) continue;
 
-    int result = 0;
     if (ts_subtree_symbol(left) < ts_subtree_symbol(right)) result = -1;
     else if (ts_subtree_symbol(right) < ts_subtree_symbol(left)) result = 1;
+    else if (ts_subtree__is_repetition(left) && ts_subtree__is_repetition(right)) {
+      // A repetition that starts with the other one has more items.
+      if (ts_subtree_children(left)[0].ptr == right.ptr) {
+        result = 1;
+      } else if (ts_subtree_children(right)[0].ptr == left.ptr) {
+        result = -1;
+      } else {
+        array_clear(&left_items);
+        array_clear(&right_items);
+        ts_subtree__append_repetition_items(left, &left_items, &stack);
+        ts_subtree__append_repetition_items(right, &right_items, &stack);
+        if (left_items.size < right_items.size) result = -1;
+        else if (right_items.size < left_items.size) result = 1;
+        for (uint32_t i = left_items.size; i > 0 && result == 0; i--) {
+          array_push(&pool->tree_stack, ts_subtree_to_mut_unsafe(*array_get(&left_items, i - 1)));
+          array_push(&pool->tree_stack, ts_subtree_to_mut_unsafe(*array_get(&right_items, i - 1)));
+        }
+      }
+    }
     else if (ts_subtree_child_count(left) < ts_subtree_child_count(right)) result = -1;
     else if (ts_subtree_child_count(right) < ts_subtree_child_count(left)) result = 1;
-    if (result != 0) {
-      array_clear(&pool->tree_stack);
-      return result;
-    }
-
-    for (uint32_t i = ts_subtree_child_count(left); i > 0; i--) {
-      Subtree left_child = ts_subtree_children(left)[i - 1];
-      Subtree right_child = ts_subtree_children(right)[i - 1];
-      array_push(&pool->tree_stack, ts_subtree_to_mut_unsafe(left_child));
-      array_push(&pool->tree_stack, ts_subtree_to_mut_unsafe(right_child));
+    else {
+      for (uint32_t i = ts_subtree_child_count(left); i > 0; i--) {
+        Subtree left_child = ts_subtree_children(left)[i - 1];
+        Subtree right_child = ts_subtree_children(right)[i - 1];
+        array_push(&pool->tree_stack, ts_subtree_to_mut_unsafe(left_child));
+        array_push(&pool->tree_stack, ts_subtree_to_mut_unsafe(right_child));
+      }
     }
   }
 
-  return 0;
+  array_clear(&pool->tree_stack);
+  array_delete(&left_items);
+  array_delete(&right_items);
+  array_delete(&stack);
+  return result;
 }
 
 static inline void ts_subtree_set_has_changes(MutableSubtree *self) {
@@ -640,9 +717,9 @@ Subtree ts_subtree_edit(Subtree self, const TSInputEdit *input_edit, SubtreePool
   array_push(&stack, ((EditEntry) {
     .tree = &self,
     .edit = (Edit) {
-      .start = {input_edit->start_byte, input_edit->start_point},
-      .old_end = {input_edit->old_end_byte, input_edit->old_end_point},
-      .new_end = {input_edit->new_end_byte, input_edit->new_end_point},
+      .start = {.extent = input_edit->start_point, .bytes = input_edit->start_byte},
+      .old_end = {.extent = input_edit->old_end_point, .bytes = input_edit->old_end_byte},
+      .new_end = {.extent = input_edit->new_end_point, .bytes = input_edit->new_end_byte},
     },
   }));
 
@@ -710,7 +787,7 @@ Subtree ts_subtree_edit(Subtree self, const TSInputEdit *input_edit, SubtreePool
         data->fragile_right = false;
         data->has_changes = false;
         data->has_external_tokens = false;
-        data->depends_on_column = false;
+        data->depends_on_column = result.data.depends_on_column;
         data->is_missing = result.data.is_missing;
         data->is_keyword = result.data.is_keyword;
         result.ptr = data;
@@ -788,7 +865,7 @@ Subtree ts_subtree_edit(Subtree self, const TSInputEdit *input_edit, SubtreePool
 Subtree ts_subtree_last_external_token(Subtree tree) {
   if (!ts_subtree_has_external_tokens(tree)) return NULL_SUBTREE;
   while (tree.ptr->child_count > 0) {
-    for (uint32_t i = tree.ptr->child_count - 1; i + 1 > 0; i--) {
+    for (int64_t i = (int64_t)tree.ptr->child_count - 1; i >= 0; i--) {
       Subtree child = ts_subtree_children(tree)[i];
       if (ts_subtree_has_external_tokens(child)) {
         tree = child;
@@ -995,9 +1072,9 @@ char *ts_subtree_string(
   return result;
 }
 
-void ts_subtree__print_dot_graph(const Subtree *self, uint32_t start_offset,
-                                 const TSLanguage *language, TSSymbol alias_symbol,
-                                 FILE *f) {
+static void ts_subtree__write_dot_node(const Subtree *self, uint32_t start_offset,
+                                       const TSLanguage *language, TSSymbol alias_symbol,
+                                       FILE *f) {
   TSSymbol subtree_symbol = ts_subtree_symbol(*self);
   TSSymbol symbol = alias_symbol ? alias_symbol : subtree_symbol;
   uint32_t end_offset = start_offset + ts_subtree_total_bytes(*self);
@@ -1033,22 +1110,60 @@ void ts_subtree__print_dot_graph(const Subtree *self, uint32_t start_offset,
   }
 
   fprintf(f, "\"]\n");
+}
 
-  uint32_t child_start_offset = start_offset;
-  uint32_t child_info_offset =
-    language->max_alias_sequence_length *
-    ts_subtree_production_id(*self);
-  for (uint32_t i = 0, n = ts_subtree_child_count(*self); i < n; i++) {
-    const Subtree *child = &ts_subtree_children(*self)[i];
-    TSSymbol subtree_alias_symbol = 0;
-    if (!ts_subtree_extra(*child) && child_info_offset) {
-      subtree_alias_symbol = language->alias_sequences[child_info_offset];
-      child_info_offset++;
+typedef struct {
+  const Subtree *subtree;
+  uint32_t child_index;
+  uint32_t child_start_offset;
+  uint32_t child_info_offset;
+} DotGraphFrame;
+
+void ts_subtree__print_dot_graph(const Subtree *self, uint32_t start_offset,
+                                 const TSLanguage *language, TSSymbol alias_symbol,
+                                 FILE *f) {
+  ts_subtree__write_dot_node(self, start_offset, language, alias_symbol, f);
+
+  Array(DotGraphFrame) stack = array_new();
+  array_push(&stack, ((DotGraphFrame) {
+    .subtree = self,
+    .child_start_offset = start_offset,
+    .child_info_offset = language->max_alias_sequence_length * ts_subtree_production_id(*self),
+  }));
+
+  while (stack.size) {
+    DotGraphFrame *frame = array_back(&stack);
+    const Subtree *subtree = frame->subtree;
+    uint32_t i = frame->child_index;
+    if (i > 0) {
+      const Subtree *child = &ts_subtree_children(*subtree)[i - 1];
+      fprintf(f, "tree_%p -> tree_%p [tooltip=%u]\n", (void *)subtree, (void *)child, i - 1);
     }
-    ts_subtree__print_dot_graph(child, child_start_offset, language, subtree_alias_symbol, f);
-    fprintf(f, "tree_%p -> tree_%p [tooltip=%u]\n", (void *)self, (void *)child, i);
-    child_start_offset += ts_subtree_total_bytes(*child);
+
+    if (i == ts_subtree_child_count(*subtree)) {
+      (void)array_pop(&stack);
+      continue;
+    }
+
+    const Subtree *child = &ts_subtree_children(*subtree)[i];
+    TSSymbol subtree_alias_symbol = 0;
+    if (!ts_subtree_extra(*child) && frame->child_info_offset) {
+      subtree_alias_symbol = language->alias_sequences[frame->child_info_offset];
+      frame->child_info_offset++;
+    }
+    ts_subtree__write_dot_node(child, frame->child_start_offset, language, subtree_alias_symbol, f);
+
+    DotGraphFrame child_frame = {
+      .subtree = child,
+      .child_start_offset = frame->child_start_offset,
+      .child_info_offset = language->max_alias_sequence_length * ts_subtree_production_id(*child),
+    };
+    frame->child_start_offset += ts_subtree_total_bytes(*child);
+    frame->child_index++;
+    array_push(&stack, child_frame);
   }
+
+  array_delete(&stack);
 }
 
 void ts_subtree_print_dot_graph(Subtree self, const TSLanguage *language, FILE *f) {

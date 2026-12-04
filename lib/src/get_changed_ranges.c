@@ -29,11 +29,11 @@ static void ts_range_array_add(
 
 bool ts_range_array_intersects(
   const TSRangeArray *self,
-  unsigned start_index,
+  uint32_t start_index,
   uint32_t start_byte,
   uint32_t end_byte
 ) {
-  for (unsigned i = start_index; i < self->size; i++) {
+  for (uint32_t i = start_index; i < self->size; i++) {
     TSRange *range = array_get(self, i);
     if (range->end_byte > start_byte) {
       if (range->start_byte >= end_byte) break;
@@ -44,12 +44,12 @@ bool ts_range_array_intersects(
 }
 
 void ts_range_array_get_changed_ranges(
-  const TSRange *old_ranges, unsigned old_range_count,
-  const TSRange *new_ranges, unsigned new_range_count,
+  const TSRange *old_ranges, uint32_t old_range_count,
+  const TSRange *new_ranges, uint32_t new_range_count,
   TSRangeArray *differences
 ) {
-  unsigned new_index = 0;
-  unsigned old_index = 0;
+  uint32_t new_index = 0;
+  uint32_t old_index = 0;
   Length current_position = length_zero();
   bool in_old_range = false;
   bool in_new_range = false;
@@ -60,18 +60,18 @@ void ts_range_array_get_changed_ranges(
 
     Length next_old_position;
     if (in_old_range) {
-      next_old_position = (Length) {old_range->end_byte, old_range->end_point};
+      next_old_position = (Length) {.extent = old_range->end_point, .bytes = old_range->end_byte};
     } else if (old_index < old_range_count) {
-      next_old_position = (Length) {old_range->start_byte, old_range->start_point};
+      next_old_position = (Length) {.extent = old_range->start_point, .bytes = old_range->start_byte};
     } else {
       next_old_position = LENGTH_MAX;
     }
 
     Length next_new_position;
     if (in_new_range) {
-      next_new_position = (Length) {new_range->end_byte, new_range->end_point};
+      next_new_position = (Length) {.extent = new_range->end_point, .bytes = new_range->end_byte};
     } else if (new_index < new_range_count) {
-      next_new_position = (Length) {new_range->start_byte, new_range->start_point};
+      next_new_position = (Length) {.extent = new_range->start_point, .bytes = new_range->start_byte};
     } else {
       next_new_position = LENGTH_MAX;
     }
@@ -140,9 +140,9 @@ void ts_range_edit(TSRange *range, const TSInputEdit *edit) {
 typedef struct {
   TreeCursor cursor;
   const TSLanguage *language;
-  unsigned visible_depth;
+  uint32_t visible_depth;
   bool in_padding;
-  Subtree prev_external_token;
+  Subtree prev_external_subtree;
 } Iterator;
 
 static Iterator iterator_new(
@@ -162,7 +162,7 @@ static Iterator iterator_new(
     .language = language,
     .visible_depth = 1,
     .in_padding = false,
-    .prev_external_token = NULL_SUBTREE,
+    .prev_external_subtree = NULL_SUBTREE,
   };
 }
 
@@ -189,6 +189,20 @@ static Length iterator_end_position(Iterator *self) {
   }
 }
 
+static uint32_t iterator_start_byte(const Iterator *self) {
+  const TreeCursorEntry *entry = array_back(&self->cursor.stack);
+  uint32_t result = entry->position.bytes;
+  if (!self->in_padding) result += ts_subtree_padding(*entry->subtree).bytes;
+  return result;
+}
+
+static uint32_t iterator_end_byte(const Iterator *self) {
+  const TreeCursorEntry *entry = array_back(&self->cursor.stack);
+  uint32_t result = entry->position.bytes + ts_subtree_padding(*entry->subtree).bytes;
+  if (!self->in_padding) result += ts_subtree_size(*entry->subtree).bytes;
+  return result;
+}
+
 static bool iterator_tree_is_visible(const Iterator *self) {
   TreeCursorEntry entry = *array_back(&self->cursor.stack);
   if (ts_subtree_visible(*entry.subtree)) return true;
@@ -209,14 +223,11 @@ static void iterator_get_visible_state(
   TSSymbol *alias_symbol,
   uint32_t *start_byte
 ) {
-  uint32_t i = self->cursor.stack.size - 1;
+  int64_t i = (int64_t)self->cursor.stack.size - 1;
 
-  if (self->in_padding) {
-    if (i == 0) return;
-    i--;
-  }
+  if (self->in_padding) i--;
 
-  for (; i + 1 > 0; i--) {
+  for (; i >= 0; i--) {
     TreeCursorEntry entry = *array_get(&self->cursor.stack, i);
 
     if (i > 0) {
@@ -280,9 +291,8 @@ static bool iterator_descend(Iterator *self, uint32_t goal_position) {
 
       position = child_right;
       if (!ts_subtree_extra(*child)) structural_child_index++;
-      Subtree last_external_token = ts_subtree_last_external_token(*child);
-      if (last_external_token.ptr) {
-        self->prev_external_token = last_external_token;
+      if (ts_subtree_has_external_tokens(*child)) {
+        self->prev_external_subtree = *child;
       }
     }
   } while (did_descend);
@@ -308,9 +318,8 @@ static void iterator_advance(Iterator *self) {
 
     const Subtree *parent = array_back(&self->cursor.stack)->subtree;
     uint32_t child_index = entry.child_index + 1;
-    Subtree last_external_token = ts_subtree_last_external_token(*entry.subtree);
-    if (last_external_token.ptr) {
-      self->prev_external_token = last_external_token;
+    if (ts_subtree_has_external_tokens(*entry.subtree)) {
+      self->prev_external_subtree = *entry.subtree;
     }
     if (ts_subtree_child_count(*parent) > child_index) {
       Length position = length_add(entry.position, ts_subtree_total_size(*entry.subtree));
@@ -339,6 +348,13 @@ static void iterator_advance(Iterator *self) {
   }
 }
 
+static Subtree iterator_prev_external_token(Iterator *self) {
+  if (self->prev_external_subtree.ptr && self->prev_external_subtree.ptr->child_count > 0) {
+    self->prev_external_subtree = ts_subtree_last_external_token(self->prev_external_subtree);
+  }
+  return self->prev_external_subtree;
+}
+
 typedef enum {
   IteratorDiffers,
   IteratorMayDiffer,
@@ -346,8 +362,8 @@ typedef enum {
 } IteratorComparison;
 
 static IteratorComparison iterator_compare(
-  const Iterator *old_iter,
-  const Iterator *new_iter
+  Iterator *old_iter,
+  Iterator *new_iter
 ) {
   Subtree old_tree = NULL_SUBTREE;
   Subtree new_tree = NULL_SUBTREE;
@@ -381,11 +397,18 @@ static IteratorComparison iterator_compare(
     new_state == TS_TREE_STATE_NONE ||
     ((old_state == ERROR_STATE) != (new_state == ERROR_STATE)) ||
     old_error_cost != new_error_cost ||
+    // Error recovery isn't local, so a rebuilt subtree containing an error can differ inside even
+    // when its summary matches.
+    (old_error_cost > 0 && old_tree.ptr != new_tree.ptr) ||
     old_has_external_tokens != new_has_external_tokens ||
     ts_subtree_has_changes(old_tree) ||
     (
       old_has_external_tokens &&
-      !ts_subtree_external_scanner_state_eq(old_iter->prev_external_token, new_iter->prev_external_token)
+      old_iter->prev_external_subtree.ptr != new_iter->prev_external_subtree.ptr &&
+      !ts_subtree_external_scanner_state_eq(
+        iterator_prev_external_token(old_iter),
+        iterator_prev_external_token(new_iter)
+      )
     )
   ) {
     return IteratorMayDiffer;
@@ -410,7 +433,7 @@ static inline void iterator_print_state(Iterator *self) {
 }
 #endif
 
-unsigned ts_subtree_get_changed_ranges(
+uint32_t ts_subtree_get_changed_ranges(
   const Subtree *old_tree, const Subtree *new_tree,
   TreeCursor *cursor1, TreeCursor *cursor2,
   const TSLanguage *language,
@@ -422,7 +445,7 @@ unsigned ts_subtree_get_changed_ranges(
   Iterator old_iter = iterator_new(cursor1, old_tree, language);
   Iterator new_iter = iterator_new(cursor2, new_tree, language);
 
-  unsigned included_range_difference_index = 0;
+  uint32_t included_range_difference_index = 0;
 
   Length position = iterator_start_position(&old_iter);
   Length next_position = iterator_start_position(&new_iter);
@@ -453,8 +476,20 @@ unsigned ts_subtree_get_changed_ranges(
       included_range_differences,
       included_range_difference_index,
       position.bytes,
-      iterator_end_position(&old_iter).bytes
+      iterator_end_byte(&old_iter)
     )) {
+      comparison = IteratorMayDiffer;
+    }
+
+    // A match only shows that a whole subtree is unchanged. Partway through one, after ascending
+    // past a change inside it, its remaining children can still differ.
+    if (
+      comparison == IteratorMatches &&
+      (
+        (!old_iter.in_padding && iterator_start_byte(&old_iter) < position.bytes) ||
+        (!new_iter.in_padding && iterator_start_byte(&new_iter) < position.bytes)
+      )
+    ) {
       comparison = IteratorMayDiffer;
     }
 
@@ -499,11 +534,11 @@ unsigned ts_subtree_get_changed_ranges(
     // Ensure that both iterators are caught up to the current position.
     while (
       !iterator_done(&old_iter) &&
-      iterator_end_position(&old_iter).bytes <= next_position.bytes
+      iterator_end_byte(&old_iter) <= next_position.bytes
     ) iterator_advance(&old_iter);
     while (
       !iterator_done(&new_iter) &&
-      iterator_end_position(&new_iter).bytes <= next_position.bytes
+      iterator_end_byte(&new_iter) <= next_position.bytes
     ) iterator_advance(&new_iter);
 
     // Ensure that both iterators are at the same depth in the tree.

@@ -3,84 +3,84 @@ use std::process::Command;
 use anyhow::{Context, Result};
 use semver::Version;
 
-use crate::{UpgradeWasmtime, create_commit};
+use crate::{UpgradeWasmtime, bail_on_err, create_commit};
 
 const WASMTIME_RELEASE_URL: &str = "https://github.com/bytecodealliance/wasmtime/releases/download";
 
 fn update_cargo(version: &Version) -> Result<()> {
     let file = std::fs::read_to_string("lib/Cargo.toml")?;
-    let mut old_lines = file.lines();
-    let mut new_lines = Vec::with_capacity(old_lines.size_hint().0);
+    let mut in_wasmtime_dependency = false;
+    let mut updated = false;
+    let mut new_lines = Vec::with_capacity(file.lines().size_hint().0);
 
-    while let Some(line) = old_lines.next() {
-        new_lines.push(line.to_string());
-        if line == "[dependencies.wasmtime-c-api]" {
-            let _ = old_lines.next();
-            new_lines.push(format!("version = \"{version}\""));
+    for line in file.lines() {
+        if line.starts_with('[') {
+            in_wasmtime_dependency = line == "[dependencies.wasmtime-c-api]";
         }
+
+        if in_wasmtime_dependency
+            && let Some((key, _)) = line.split_once('=')
+            && key.trim() == "version"
+        {
+            new_lines.push(format!("{key}= \"{version}\""));
+            updated = true;
+        } else {
+            new_lines.push(line.to_string());
+        }
+    }
+
+    if !updated {
+        anyhow::bail!("Failed to find wasmtime-c-api version in lib/Cargo.toml");
     }
 
     std::fs::write("lib/Cargo.toml", new_lines.join("\n") + "\n")?;
 
-    Command::new("cargo")
+    let output = Command::new("cargo")
         .arg("update")
-        .status()
-        .map(|_| ())
-        .with_context(|| "Failed to execute cargo update")
-}
-
-fn zig_fetch(lines: &mut Vec<String>, version: &Version, url_suffix: &str) -> Result<()> {
-    let url = &format!("{WASMTIME_RELEASE_URL}/v{version}/wasmtime-v{version}-{url_suffix}");
-    println!("  Fetching {url}");
-    lines.push(format!("            .url = \"{url}\","));
-
-    let output = Command::new("zig")
-        .arg("fetch")
-        .arg(url)
-        .output()
-        .with_context(|| format!("Failed to execute zig fetch {url}"))?;
-
-    let hash = String::from_utf8_lossy(&output.stdout);
-    lines.push(format!("            .hash = \"{}\",", hash.trim_end()));
+        .spawn()?
+        .wait_with_output()?;
+    bail_on_err(&output, "Failed to run cargo update")?;
 
     Ok(())
 }
 
+const WASMTIME_PLATFORMS: &[(&str, &[&str])] = &[
+    ("android", &["aarch64", "x86_64"]),
+    (
+        "linux",
+        &["aarch64", "armv7", "i686", "riscv64gc", "s390x", "x86_64"],
+    ),
+    ("macos", &["aarch64", "x86_64"]),
+    ("mingw", &["x86_64"]),
+    ("musl", &["aarch64", "x86_64"]),
+    ("windows", &["aarch64", "i686", "x86_64"]),
+];
+
 fn update_zig(version: &Version) -> Result<()> {
-    let file = std::fs::read_to_string("build.zig.zon")?;
-    let mut old_lines = file.lines();
-    let new_lines = &mut Vec::with_capacity(old_lines.size_hint().0);
-
-    macro_rules! match_wasmtime_zig_dep {
-        ($line:ident, {$($platform:literal => [$($arch:literal),*]),*,}) => {
-            match $line {
-                $($(concat!("        .wasmtime_c_api_", $arch, "_", $platform, " = .{") => {
-                    let (_, _) = (old_lines.next(), old_lines.next());
-                    let suffix = if $platform == "windows" || $platform == "mingw" {
-                        concat!($arch, "-", $platform, "-c-api.zip")
-                    } else {
-                        concat!($arch, "-", $platform, "-c-api.tar.xz")
-                    };
-                    zig_fetch(new_lines, version, suffix)?;
-                })*)*
-                _ => {}
-            }
+    for (platform, arches) in WASMTIME_PLATFORMS {
+        let ext = if matches!(*platform, "windows" | "mingw") {
+            "zip"
+        } else {
+            "tar.xz"
         };
-    }
+        for arch in *arches {
+            let name = format!("wasmtime_c_api_{arch}_{platform}");
+            let url = format!(
+                "{WASMTIME_RELEASE_URL}/v{version}/wasmtime-v{version}-{arch}-{platform}-c-api.{ext}"
+            );
+            println!("  Fetching {url}");
 
-    while let Some(line) = old_lines.next() {
-        new_lines.push(line.to_string());
-        match_wasmtime_zig_dep!(line, {
-            "android" => ["aarch64", "x86_64"],
-            "linux"   => ["aarch64", "armv7", "i686", "riscv64gc", "s390x", "x86_64"],
-            "macos"   => ["aarch64", "x86_64"],
-            "mingw"   => ["x86_64"],
-            "musl"    => ["aarch64", "x86_64"],
-            "windows" => ["aarch64", "i686", "x86_64"],
-        });
+            // `--save` makes zig fetch into the project-local package directory and update
+            // `.url` and `.hash` in place (keeping `.lazy`).
+            let output = Command::new("zig")
+                .arg("fetch")
+                .arg(format!("--save-exact={name}"))
+                .arg(&url)
+                .output()
+                .with_context(|| format!("Failed to execute zig fetch {url}"))?;
+            bail_on_err(&output, &format!("`zig fetch {url}` failed"))?;
+        }
     }
-
-    std::fs::write("build.zig.zon", new_lines.join("\n") + "\n")?;
 
     Ok(())
 }

@@ -1,5 +1,6 @@
 use std::{
-    path::{Path, PathBuf},
+    iter,
+    path::{Component, Path, PathBuf},
     sync::{LazyLock, Mutex},
 };
 
@@ -23,14 +24,14 @@ impl<T> JSResultExt<T> for Result<T, rquickjs::Error> {
         match self {
             Ok(v) => Ok(v),
             Err(rquickjs::Error::Exception) => Err(format_js_exception(ctx.catch())),
-            Err(e) => Err(JSError::QuickJS(e.to_string())),
+            Err(e) => Err(JSError::QuickJS(e.to_string().into())),
         }
     }
 }
 
 fn format_js_exception(v: Value) -> JSError {
     let Some(exception) = v.into_exception() else {
-        return JSError::QuickJS("Expected a JS exception".to_string());
+        return JSError::QuickJS("Expected a JS exception".to_string().into());
     };
 
     let error_obj = exception.as_object();
@@ -43,9 +44,9 @@ fn format_js_exception(v: Value) -> JSError {
     }
 
     if parts.is_empty() {
-        JSError::QuickJS(exception.to_string())
+        JSError::QuickJS(exception.to_string().into())
     } else {
-        JSError::QuickJS(parts.join("\n"))
+        JSError::QuickJS(parts.join("\n").into())
     }
 }
 
@@ -305,9 +306,23 @@ pub fn execute_native_runtime(grammar_path: &Path) -> JSResult<String> {
     runtime.set_loader(resolver, loader);
 
     let cwd = std::env::current_dir().map_err(|e| JSError::IO(IoError::new(e, None)))?;
-    let relative_path = pathdiff::diff_paths(grammar_path, &cwd)
-        .map(|p| p.to_string_lossy().to_string())
-        .ok_or(JSError::RelativePath)?;
+    let grammar_components = grammar_path.components().collect::<Vec<_>>();
+    let cwd_components = cwd.components().collect::<Vec<_>>();
+    let common_len = grammar_components
+        .iter()
+        .zip(&cwd_components)
+        .take_while(|(grammar, cwd)| grammar == cwd)
+        .count();
+
+    if common_len == 0 {
+        return Err(JSError::RelativePath);
+    }
+
+    let relative_path = iter::repeat_n(Component::ParentDir, cwd_components.len() - common_len)
+        .chain(grammar_components[common_len..].iter().copied())
+        .collect::<PathBuf>()
+        .to_string_lossy()
+        .to_string();
 
     context.with(|ctx| -> JSResult<String> {
         let globals = ctx.globals();
@@ -363,6 +378,7 @@ mod tests {
         fs,
         sync::{Arc, Mutex, OnceLock},
     };
+
     use tempfile::TempDir;
 
     use super::*;
@@ -395,7 +411,11 @@ mod tests {
                 r"
                 module.exports = grammar({
                   name: 'test',
-                  rules: { source_file: $ => 'hello' }
+                  word: $ => $.identifier,
+                  rules: {
+                    source_file: $ => $.identifier,
+                    identifier: $ => 'hello'
+                  }
                 });
             ",
             )
@@ -403,6 +423,7 @@ mod tests {
 
             let json = execute_native_runtime(&grammar_path).expect("Failed to execute grammar");
             assert!(json.contains("\"name\": \"test\""));
+            assert!(json.contains("\"word\": \"identifier\""));
             assert!(json.contains("\"hello\""));
         });
     }
